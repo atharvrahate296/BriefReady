@@ -1,0 +1,530 @@
+# Architecture
+
+This document explains how BriefReady is put together, why the pieces are ordered the way they are, and where to change things safely.
+
+For setup instructions, see the [README](../README.md). For endpoint-level details, see [API.md](API.md).
+
+---
+
+## 1. Design in one paragraph
+
+BriefReady is a **single Node.js service**. Express exposes a small JSON API and, in production, serves the built React app from `client/dist`. The analysis pipeline is a deterministic core wrapped around a small number of constrained model calls. Models may only *propose* requirements and verdicts; deterministic code decides what becomes `Confirmed`. Shared JSON Schemas and enums live in `shared/` so the API boundary, the AI boundary, and the tests agree on the same contracts.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Browser (React 19 + Vite)                                    │
+│  • input + disclosure      • 4-state workspace               │
+│  • evidence highlighting   • Assumption Ledger               │
+│  • copy/export             • opt-in localStorage draft       │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ POST /api/analyze (JSON)
+┌───────────────────────────▼──────────────────────────────────┐
+│ Express (server/index.js)                                    │
+│  security headers → JSON body limit → routes → static SPA    │
+└───────────────────────────┬──────────────────────────────────┘
+                            │
+┌───────────────────────────▼──────────────────────────────────┐
+│ inputGuard.js                                                │
+│  Ajv input validation · length · control chars · rate limit  │
+│  freeze request · SHA-256 hash · analysisId                  │
+└───────────────────────────┬──────────────────────────────────┘
+                            │
+┌───────────────────────────▼──────────────────────────────────┐
+│ pipeline.js                                                  │
+│  Call 1 → EGRV (L0/L1 → Call 2/L2 → L3) → rule table         │
+│  → conflicts → CAMRD → Call 3 → ICQP → brief compiler        │
+└───────────────────────────┬──────────────────────────────────┘
+                            │
+┌───────────────────────────▼──────────────────────────────────┐
+│ shared/ (schemas, enums, lexicons, domain templates)         │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. Module map
+
+| File | Responsibility | Key exports |
+| :--- | :--- | :--- |
+| `server/index.js` | Express app factory, security headers, routes, SPA fallback, error handler. | `createApp`, `EXAMPLE_REQUEST` |
+| `server/inputGuard.js` | Validates the request body, enforces limits, applies the in-memory rate limiter, freezes the original text, creates a hash and analysis ID. | `guardAndFreezeInput`, `checkRateLimit`, `resetRateLimits` |
+| `server/pipeline.js` | Orchestrates extraction, verification, classification, gap detection, prioritisation, and compilation. | `runAnalysisPipeline` |
+| `server/aiProvider.js` | Provider registry, Gemini/OpenAI adapters, schema repair loop, retries, model fallback, degraded detection. | `hasAnyProviderConfigured`, `runCall1Extraction`, `runCall2AdversarialVerdict`, `runCall3GapContextualisation` |
+| `server/rulesFallbackExtractor.js` | Sentence-based extractor used when no provider is available or all calls fail. | `extractCandidatesRulesOnly`, `detectProjectContextRules` |
+| `server/verification/egrv.js` | L0 span resolution, L1 polarity/condition checks, L3 grounding, ambiguity detection, and the final rule table. | `resolveSpanL0`, `checkPolarityL1`, `checkGroundingL3`, `detectAmbiguity`, `classifyCandidate` |
+| `server/conflictDetector.js` | Finds typed quantity conflicts within a category and demotes both items. | `detectConflicts` |
+| `server/camrd.js` | Selects domain checklists, detects absent/excluded/delegated fields, and triages gaps. | `detectMissingRequirements` |
+| `server/icqp.js` | Scores, suppresses, deduplicates, orders, and caps client questions. | `prioritiseQuestions` |
+| `server/briefCompiler.js` | Builds the structured brief, deliverables checklist, and Markdown export. | `compileBrief`, `renderBriefMarkdown` |
+| `shared/schemas.js` | Ajv schemas for API input and all three AI calls. | `AnalysisInputSchema`, `Call1ExtractionSchema`, `Call2VerdictSchema`, `Call3GapContextSchema`, validators |
+| `shared/domainTemplates.js` | Versioned domain checklists, ICQP weights, factor labels. | `DOMAIN_TEMPLATES`, `TAXONOMY_VERSION`, `ICQP_FACTOR_WEIGHTS`, `ICQP_FACTOR_LABELS` |
+| `shared/reasonCodes.js` | Statuses, categories, priorities, domains, shapes, delivery models, reason codes. | `REQUIREMENT_STATUS`, `REASON_CODES`, … |
+| `shared/lexicons.js` | Negation, condition, optionality, quantifier, vague-term, synonym, and actor lexicons. | `NEGATION_CUES`, `VAGUE_QUALIFIERS`, `GROUNDING_SYNONYMS`, … |
+| `client/src/App.jsx` | Input view, workspace tabs, status filters, evidence highlighting, inline editing, ledger, copy, reset, loading stages. | default app component |
+| `client/src/utils/briefHelpers.js` | Client-ready brief Markdown, title derivation, questions copy text. | `buildClientBriefMarkdown`, `buildQuestionsCopyText`, `deriveProjectTitle` |
+
+---
+
+## 3. Request lifecycle
+
+### 3.1 Input guard
+
+1. Reject non-object bodies.
+2. Validate against `AnalysisInputSchema` (`requestText` required, 1–25,000 chars; optional `forceDegraded`, `idempotencyKey`).
+3. Reject whitespace-only text with a friendly message.
+4. Reject text over `MAX_REQUEST_CHARS` with `413`.
+5. Reject control characters (allowing `\n`, `\r`, `\t`).
+6. Freeze the string and compute:
+   - `requestHash` — first 16 hex characters of SHA-256.
+   - `analysisId` — `an_` plus a truncated UUID.
+
+The raw text is passed in memory only. Nothing is logged or persisted.
+
+### 3.2 Pipeline
+
+`runAnalysisPipeline` receives the frozen request and executes:
+
+1. **Extraction** — Call 1, or the rules extractor if degraded.
+2. **Pre-verification** — L0, L1, L3, and ambiguity checks for every candidate. These are cheap and deterministic, so they run before any second model call.
+3. **Adversarial verification** — Call 2 runs only for candidates that passed L0 and L1. Each candidate is sent as `{ id, quote, claim }`; the original request is deliberately excluded.
+4. **Classification** — the rule table combines gate results and applies the degraded-mode rule.
+5. **Conflict detection** — mutates conflicting items to `Unclear` and produces conflict cards.
+6. **Gap detection** — CAMRD selects templates and returns essential/recommended gaps.
+7. **Gap contextualisation** — Call 3 rephrases essential gap questions, optionally adding up to three non-mandatory suggestions.
+8. **Question prioritisation** — ICQP scores and caps at 8.
+9. **Compilation** — the deterministic brief, checklist, and Markdown are produced.
+10. **Banners** — `isLowSignal` and `coversEssentials` flags are computed for the UI.
+
+Stage timings (`extractMs`, `verifyMs`, `gapMs`, `totalMs`) are returned for observability.
+
+### 3.3 Classified item shape
+
+```json
+{
+  "id": "REQ-001",
+  "category": "deliverable",
+  "description": "Home, Menu, and Contact pages",
+  "priority": "must",
+  "status": "confirmed",
+  "reasonCode": "VERIFIED_STATEMENT",
+  "reasonText": "Quotation located in original request …",
+  "ambiguousTerms": [],
+  "isExclusion": false,
+  "hideQuote": false,
+  "origin": "client_request",
+  "evidence": {
+    "quote": "We definitely need a Home page, Menu page, and Contact page",
+    "start": 72,
+    "end": 135
+  },
+  "verification": {
+    "matchType": "exact_document",
+    "verified": true,
+    "l1Passed": true,
+    "l2Verdict": "entails",
+    "l3Passed": true
+  }
+}
+```
+
+`hideQuote` is set when the span could not be located; the UI then never renders a fabricated quotation.
+
+---
+
+## 4. Verification engine (EGRV)
+
+### 4.1 L0 — span resolution
+
+`resolveSpanL0(originalRequest, quote, claimedStart, claimedEnd)` tries, in order:
+
+1. **Exact at claimed offset** — `originalRequest.slice(start, end) === quote`.
+2. **Document-wide exact** — `indexOf(quote)`.
+3. **Normalised search** — curly quotes, curly apostrophes, en-dashes/em-dashes, whitespace runs, and case are normalised while an index map preserves original UTF-16 offsets.
+4. **Token-anchored fuzzy alignment** — quote must have ≥ 6 tokens; each sentence with ≥ 6 tokens is compared using Jaccard similarity; the best sentence at ≥ 0.90 wins.
+5. Otherwise `unlocated`.
+
+Only a located quote can proceed. This is what makes fabricated citations impossible to confirm.
+
+### 4.2 L1 — polarity, condition, optionality, quantifier
+
+`checkPolarityL1(quote, claim, category)` compares cue sets extracted from both strings:
+
+| Condition | Outcome |
+| :--- | :--- |
+| Negation mismatch | Fail with `NEGATED_OR_QUALIFIED`. |
+| Both negated and category is `exclusion` (or claim is negated) | Pass as a confirmed exclusion. |
+| Quote has a conditional cue and the claim drops it | Fail with `NEGATED_OR_QUALIFIED`. |
+| Quote or claim is optional | Fail with `OPTIONAL_FEATURE`. |
+| Quantifier present in quote but missing from claim | Fail with `NEGATED_OR_QUALIFIED`. |
+
+Cue lists live in `shared/lexicons.js`, so they can be tuned without touching logic.
+
+### 4.3 L2 — adversarial semantic verdict
+
+Call 2 is intentionally blind: it sees only the located quotation and the proposed claim. It returns:
+
+| Verdict | Meaning | Rule-table result |
+| :--- | :--- | :--- |
+| `entails` with `addedContent: []` | The quote fully supports the claim. | Continue to L3. |
+| `entails` with added content | The claim added scope. | `PARTIAL_SUPPORT` → `Unclear`. |
+| `partial` | Partially supported. | `PARTIAL_SUPPORT` → `Unclear`. |
+| `contradicts` | The quote opposes the claim. | `CONTRADICTED_BY_QUOTE` → `Unclear`. |
+| `unsupported` | No entailment. | `UNSUPPORTED_BY_QUOTE` → `Unclear`. |
+
+If Call 2 fails, the pipeline switches to degraded mode; unverified items become `Unclear` with `DEGRADED_RULE_BASED`.
+
+### 4.4 L3 — grounding
+
+`checkGroundingL3(quote, claim)` verifies that:
+
+- Every number in the claim appears in the quote.
+- Every month or weekday name in the claim appears in the quote.
+- Every actor token (client, developer, designer, admin, …) appears directly in the quote or through `GROUNDING_SYNONYMS`.
+
+This catches the classic "few pages" → "5 pages" upgrade that a language model might make.
+
+### 4.5 Ambiguity and the rule table
+
+`detectAmbiguity` flags subjective qualifiers such as *modern*, *simple*, *quickly*, *scalable*, *ASAP*, and *etc.*. Each has an actionable prompt, e.g. *"What visual style, references, or layout standards define 'modern'?"*
+
+`classifyCandidate` is the only place that assigns `Confirmed`. It evaluates gates in order and returns on the first failure:
+
+```
+L0 fail            → Unclear · UNLOCATED (quote hidden)
+L1 fail            → Unclear · NEGATED_OR_QUALIFIED / OPTIONAL_FEATURE
+degraded / no L2   → Unclear · DEGRADED_RULE_BASED
+L2 contradicts     → Unclear · CONTRADICTED_BY_QUOTE
+L2 partial/added   → Unclear · PARTIAL_SUPPORT
+L2 unsupported     → Unclear · UNSUPPORTED_BY_QUOTE
+L3 fail            → Unclear · MISSING_GROUNDING
+ambiguity present  → Unclear · AMBIGUOUS_QUALIFIER
+otherwise          → Confirmed · VERIFIED_STATEMENT or EXCLUSION_CONFIRMED
+```
+
+Because no branch can produce `Confirmed` from a failure, the "demote-only" invariant holds structurally.
+
+---
+
+## 5. Provider layer
+
+### 5.1 Configuration and order
+
+`getConfiguredProviders()` reads `PRIMARY_PROVIDER` (default `gemini`) and returns all providers with non-empty keys, primary first. The secondary provider is therefore an automatic fallback.
+
+```
+PRIMARY_PROVIDER=gemini + both keys  → ['gemini', 'openai']
+PRIMARY_PROVIDER=openai + both keys  → ['openai', 'gemini']
+only one key                          → [that provider]
+no keys                               → []  → degraded mode
+```
+
+### 5.2 Calls and constraints
+
+| Call | Purpose | Input | Schema |
+| :--- | :--- | :--- | :--- |
+| 1 | Context + candidate extraction | Client request delimited in `<CLIENT_REQUEST>` | `Call1ExtractionSchema` |
+| 2 | Adversarial entailment verdicts | Only located quote + claim | `Call2VerdictSchema` |
+| 3 | Gap question rephrasing | Domains, project shape, template questions | `Call3GapContextSchema` |
+
+All calls use `temperature: 0`, JSON-schema structured output, no tools, no browsing, and `AbortSignal.timeout(PROVIDER_TIMEOUT_MS)`.
+
+### 5.3 Repair, retry, and fallback
+
+`invokeStructuredWithRepair` attempts a provider **twice**:
+
+1. First attempt with the normal prompt.
+2. If Ajv validation failed, a second attempt appends the formatted validation errors and asks for a corrected JSON object.
+
+If the call throws and Gemini returns `429` or `503`, the code waits briefly and, when configured with a non-default model, retries once with `gemini-2.5-flash`.
+
+If both attempts fail, `callWithFallback` moves to the next provider. If all providers fail, the pipeline degrades.
+
+### 5.4 Gemini schema quirk
+
+Gemini's schema compiler rejects tight bounds (`minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, `additionalProperties`). `toGeminiSchema` strips those keywords for the **request only**; full strict Ajv validation still runs on the response. This keeps one schema source of truth without breaking Gemini's structured output.
+
+### 5.5 Degraded rules-only mode
+
+`extractCandidatesRulesOnly` splits the request into sentences (up to 25), classifies each by keyword heuristics (budget, date, responsibility, constraint, deliverable, quality, exclusion, feature), and assigns verbatim quotes and offsets. Context detection uses domain keyword regexes and non-project signals.
+
+In degraded mode:
+
+- L0 and L1 still run.
+- L2 is skipped.
+- Items that pass L0/L1 become `Unclear` with `DEGRADED_RULE_BASED`; items that fail an earlier gate keep their specific reason code.
+- Gap detection, prioritisation, and compilation still run.
+- The UI shows an amber banner.
+
+This is a real, useful analysis — just a conservative one.
+
+---
+
+## 6. CAMRD — missing requirement detection
+
+`detectMissingRequirements` implements IMP-2:
+
+1. **Select domains.** Use up to three detected domains plus `general`.
+2. **Union and deduplicate.** Build a `Map` keyed by `fieldId`; the first template wins.
+3. **Check every field** against `originalRequest` plus all confirmed descriptions/quotes:
+   - `exclusionPatterns` → addressed (e.g. "no blog" addresses core features).
+   - `presencePatterns` → addressed.
+   - `delegationPatterns` → still a gap, but use the narrower delegation question.
+4. **Triage by tier.**
+   - `essential` → `missingEssentials` (shown as Missing, asked as a question).
+   - `recommended` → `recommendedConsiderations` (collapsed "Other considerations").
+   - `optional` → omitted entirely.
+
+### Template shape
+
+```js
+{
+  fieldId: 'web_pages_list',
+  label: 'Exact list of pages or views',
+  tier: 'essential',
+  dependsOn: null,
+  questionTemplate: 'Which specific pages or views does the website need …?',
+  delegationQuestionTemplate: 'Since you left the page structure open …?',
+  whyItMatters: 'Page count and structure directly drive design …',
+  presencePatterns: [/* RegExp[] */],
+  exclusionPatterns: [/* RegExp[] */],
+  delegationPatterns: [/* RegExp[] */],
+  factorScores: { scope: 3, deliveryDependency: 2, acceptance: 2, reworkRisk: 3, budget: 2, deadline: 2, implementationUncertainty: 1 }
+}
+```
+
+### Bundled domains and fields
+
+| Domain | Essential fields | Recommended | Optional |
+| :--- | :--- | :--- | :--- |
+| `general` | deadline, budget, definition of done | approver | — |
+| `web` | pages list, content ownership, core features | hosting/domain | SEO & analytics |
+| `mobile` | platforms, auth/offline | store submission | — |
+| `software_api` | integrations, auth & roles | deployment environment | — |
+| `design` | deliverable format, brand guidelines | revision rounds | — |
+| `ai_ml` | data/privacy, accuracy & human fallback | cost & latency | — |
+
+Dependencies exist where an answer changes the question: content ownership depends on the pages list, offline auth depends on platform choice, and AI accuracy depends on data/privacy constraints.
+
+---
+
+## 7. ICQP — question prioritisation
+
+### 7.1 Scoring
+
+Each question carries seven factor scores from 0–3. The total is a weighted sum:
+
+| Factor | Weight | Label |
+| :--- | ---: | :--- |
+| Scope boundary | 1.4 | `scope` |
+| Delivery dependency | 1.3 | `deliveryDependency` |
+| Rework risk | 1.3 | `reworkRisk` |
+| Acceptance criteria | 1.2 | `acceptance` |
+| Timeline & deadline | 1.2 | `deadline` |
+| Budget alignment | 1.1 | `budget` |
+| Technical uncertainty | 1.0 | `implementationUncertainty` |
+
+The dominant factor is the one with the largest `score × weight` contribution; it is displayed on each question. Conflict questions receive a flat set of factors plus a **+2 bonus** and are forced to `P0 Critical`.
+
+Priority bands:
+
+- `P0 Critical` — essential and score ≥ 15.
+- `P1 High` — score ≥ 12, or any essential.
+- `P2 Medium` — everything else.
+
+### 7.2 Pipeline of filters
+
+```
+Candidates from missing essentials
+        + conflict questions
+        + unclear-item questions
+                │
+                ▼
+   Suppression  (Jaccard ≥ 0.75 vs any confirmed statement)
+                │
+                ▼
+   Dedupe       (same fieldId, or Jaccard ≥ 0.75; keep higher score, union links)
+                │
+                ▼
+   Sort         (score desc → essential first → id)
+                │
+                ▼
+   Cap          (essentials guaranteed, total ≤ 8)
+                │
+                ▼
+   Dependency order (prerequisite before dependent; dependent marked conditional)
+                │
+                ▼
+   Numbering    (rank 1..n, displayId Q-01..Q-nn)
+```
+
+The cap algorithm takes up to eight essentials, then appends non-essentials, then slices to eight. If there are more than eight essentials, the highest-scoring eight survive.
+
+---
+
+## 8. Conflict detection
+
+`detectConflicts` groups non-exclusion items by category and compares all pairs. `extractTypedNumbers` recognises values with units: pages, weeks, days, months, hours, users, screens, revisions, currency symbols and codes.
+
+If two items in the same category share a unit but differ in value (e.g. "2 weeks" vs "6 weeks", or "3 pages" vs "10 pages"), both are demoted to `Unclear` with `CONFLICTING_REQUIREMENTS`, and a conflict card with a disambiguating question is produced. ICQP then ranks that conflict question highest.
+
+This is deliberately narrow: it catches quantitative contradictions, not arbitrary logical ones.
+
+---
+
+## 9. Brief compiler
+
+`compileBrief` builds the structured brief from classified items:
+
+| Section | Source | Rule |
+| :--- | :--- | :--- |
+| Overview | context + confirmed date/budget/responsibility | Missing values become `To be confirmed`. |
+| Confirmed requirements | `status === confirmed`, non-exclusion | Includes the verbatim quote. |
+| Confirmed exclusions | `status === confirmed` and exclusion | Rendered as out of scope. |
+| Needs clarification | `status === unclear` | Includes the reason; hides unverified quotes. |
+| Missing decisions | `missingEssentials` | Always `To be confirmed` + why it matters. |
+| User decisions | `status === user_confirmed` | Attributed to the user, not the client. |
+| Assumption Ledger | passed in by the caller | Server-side pipeline starts empty. |
+
+Deliverables are split into `confirmed` (checked) and `provisional` (unchecked, suffixed with *To be confirmed*).
+
+`renderBriefMarkdown` produces a portable Markdown document. The UI additionally compiles an extended, client-ready brief in `client/src/utils/briefHelpers.js` so user edits and ledger entries are included without a server round-trip.
+
+---
+
+## 10. Frontend architecture
+
+### 10.1 State
+
+`App.jsx` is a single component with local state:
+
+| State | Purpose |
+| :--- | :--- |
+| `requestText`, `saveDraftOptIn` | Input and opt-in persistence. |
+| `loading`, `loadingStageIdx` | Named-stage loading labels. |
+| `errorMsg` | Preserved-input error banner. |
+| `result` | Full `AnalysisResult`. |
+| `activeTab` | `requirements` · `brief` · `questions` · `ledger`. |
+| `statusFilter` | Click-to-filter the four-state summary strip. |
+| `mobilePane` | `request` · `gaps` · `brief` segmented mobile view. |
+| `highlightedSpan` | `{ start, end, id }` for quote highlighting and scroll-into-view. |
+| `assumptionLedger` | User decisions with reason, resolved ID, timestamp. |
+| `userOverrides` | Edited overview fields (deadline, budget, definition of done). |
+| `editingTarget`, `editValue`, `editReason` | Inline edit dialog. |
+| `copiedKey`, `clipboardFallback` | Clipboard feedback or selectable fallback textarea. |
+| `liveAnnouncement` | `aria-live` status message. |
+
+### 10.2 Workspace layout
+
+- **Desktop:** two panes. Left is the immutable original request; right is the review workspace.
+- **Mobile:** segmented control between request, gaps, and brief.
+- The right pane starts with a clickable four-state summary strip, then four tabs:
+  1. Requirements & Gaps
+  2. Draft Brief & Checklist
+  3. Questions
+  4. Assumption Ledger
+- Every card can jump to its evidence with "Show in request"; the matching span is wrapped in `<mark>` and scrolled into view.
+
+### 10.3 Human edits
+
+`startEditing` / `submitEdit` require both a value and a reason. On submit:
+
+- An item edit updates the description and sets `status: 'user_confirmed'` with `reasonText: "Edited by you: …"`.
+- A gap edit appends a new `user_confirmed` deliverable with `reasonText: "You added: …"`.
+- An overview field edit stores a `userOverrides` value used by the client-side brief compiler.
+
+A ledger entry is prepended with `field`, `value`, `reason`, `resolvedId`, and a timestamp. Ledger entries suppress the corresponding missing-decision card and checklist line.
+
+### 10.4 Privacy controls
+
+- Drafts are stored at `briefready_optin_draft_v1` **only** when the opt-in toggle is on.
+- Turning the toggle off removes the key immediately.
+- The "clear saved draft" action also clears the textarea.
+- A pre-analysis disclosure explains that text is sent to an external AI provider.
+
+### 10.5 Clipboard
+
+The app uses `navigator.clipboard.writeText` when available. On permission denial or absence, it opens a read-only textarea with the text selected, so copy always has a fallback.
+
+### 10.6 Accessibility
+
+- Icon + text + colour for every status.
+- `role="tablist"` / `role="tab"` / `aria-selected` on navigation.
+- `aria-live="polite"` announcements for analysis results and evidence jumps.
+- Keyboard-operable buttons and forms.
+- Responsive reflow down to a 360 px viewport.
+
+---
+
+## 11. Failure handling
+
+| Failure | Handling |
+| :--- | :--- |
+| Empty or whitespace input | `400` with a friendly message; zero model calls. |
+| Invalid JSON | `400 "Malformed JSON request body."` |
+| Oversized request | `413` with the character limit. |
+| Control characters | `400` with a clear reason. |
+| Rate limit exceeded | `429` with seconds to wait. |
+| No provider configured | Automatic degraded rules-only mode; nothing confirmed. |
+| Provider timeout | Attempt-level failure, then retry/fallback, then degraded. |
+| Invalid model JSON | Ajv failure, one repair attempt with error paths, then fallback. |
+| All providers failed | Degraded mode, amber banner, analysis still returned. |
+| Unsupported quotation | `Unclear` with `UNLOCATED`, quote hidden. |
+| Contradictory numbers | Both items `Unclear`, conflict card, one high-priority question. |
+| Non-project input | `isProjectRequest: false` with a reason; the UI can continue using the general domain. |
+| Prompt injection | Treated as data, no tools, schema + gates still enforce evidence. |
+| Unexpected server error | Generic `500` message; request text and stack traces are never echoed. |
+
+---
+
+## 12. Testing strategy
+
+| Suite | Focus |
+| :--- | :--- |
+| `tests/api.test.js` | Route contracts, degraded end-to-end analysis, non-project detection, injection resistance. |
+| `tests/egrv.test.js` | Span resolution tiers, negation/condition/optionality handling, grounding, and the demote-only invariant. |
+| `tests/camrd_icqp.test.js` | Exclusion handling, delegation, ranking, cap, dependency order, brief placeholders. |
+
+Tests are deterministic and offline: no provider credentials are needed. The API tests force degraded mode through the request body.
+
+---
+
+## 13. Extension guide
+
+### Add a domain checklist
+
+1. Add an entry to `DOMAIN_TEMPLATES` in `shared/domainTemplates.js`.
+2. Use a unique prefix for `fieldId` values (e.g. `crm_`).
+3. Provide `presencePatterns`, `exclusionPatterns`, `delegationPatterns`, `factorScores`, and a `tier`.
+4. If it is a new domain value, add it to `PROJECT_DOMAINS` in `shared/reasonCodes.js` and to the Call 1 schema enum automatically (it imports the constant).
+5. Add a test in `tests/camrd_icqp.test.js`.
+
+### Add a provider
+
+1. Add a `callX` adapter in `server/aiProvider.js` following `callGemini` / `callOpenAI`.
+2. Register it in `getConfiguredProviders` and `invokeStructuredWithRepair`.
+3. Keep the schema in `shared/schemas.js`; do not create a parallel schema.
+4. Validate the response with Ajv before returning it.
+
+### Tune verification
+
+- Cue words and vague terms: `shared/lexicons.js`.
+- Fuzzy threshold and token minimum: `resolveSpanL0` in `server/verification/egrv.js`.
+- Grounding synonyms: `GROUNDING_SYNONYMS`.
+- Reason-code copy: `shared/reasonCodes.js`.
+
+Never make a gate promote an item; gates should only demote. Confirmation must remain exclusive to the final branch of `classifyCandidate`.
+
+### Change question ranking
+
+Edit `ICQP_FACTOR_WEIGHTS` and the per-field `factorScores`. Keep the 8-question cap and the essential guarantee in `prioritiseQuestions` unless you deliberately change the product contract.
+
+---
+
+## 14. Deployment notes
+
+- **Single service.** `npm run build` then `npm start`; Express serves `client/dist` when it exists.
+- **Port.** Read from `PORT`. Render/Railway inject it automatically.
+- **Health check.** Point the platform probe at `/api/health`.
+- **Secrets.** Set `GEMINI_API_KEY` / `OPENAI_API_KEY` as environment variables; never commit `.env`.
+- **Scaling.** The rate limiter is in-memory and per instance. Horizontal scaling requires a shared store.
+- **Proxy awareness.** `req.ip` reflects the socket address; behind a proxy, configure Express `trust proxy` if you need real client IPs for rate limiting.

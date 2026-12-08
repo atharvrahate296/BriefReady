@@ -1,0 +1,222 @@
+import {
+  resolveSpanL0,
+  checkPolarityL1,
+  checkGroundingL3,
+  detectAmbiguity,
+  classifyCandidate
+} from './verification/egrv.js';
+import { detectConflicts } from './conflictDetector.js';
+import { detectMissingRequirements } from './camrd.js';
+import { prioritiseQuestions } from './icqp.js';
+import { compileBrief } from './briefCompiler.js';
+import { extractCandidatesRulesOnly } from './rulesFallbackExtractor.js';
+import {
+  hasAnyProviderConfigured,
+  runCall1Extraction,
+  runCall2AdversarialVerdict,
+  runCall3GapContextualisation
+} from './aiProvider.js';
+import { REQUIREMENT_STATUS } from '../shared/reasonCodes.js';
+
+/**
+ * Orchestrates the 15-step BriefReady pipeline.
+ * Returns a complete, auditable AnalysisResult.
+ */
+export async function runAnalysisPipeline({ analysisId, requestHash, originalRequest, forceDegraded = false }) {
+  const startedAt = Date.now();
+  const stageTimings = {};
+  let degradedMode = forceDegraded || !hasAnyProviderConfigured();
+  let activeProvider = 'rules_only';
+
+  // Step 5-6: Context + Candidate Extraction (Call 1 or Rules Fallback)
+  const tExtractStart = Date.now();
+  let extraction = null;
+
+  if (!degradedMode) {
+    const call1 = await runCall1Extraction(originalRequest);
+    if (call1.ok) {
+      extraction = call1.data;
+      activeProvider = call1.provider;
+    } else {
+      degradedMode = true;
+    }
+  }
+
+  if (!extraction) {
+    extraction = extractCandidatesRulesOnly(originalRequest);
+  }
+  stageTimings.extractMs = Date.now() - tExtractStart;
+
+  // Step 7a: Deterministic L0 Span Resolution & L1 Polarity/Condition
+  const tVerifyStart = Date.now();
+  const preVerified = extraction.candidates.map((cand) => {
+    const l0 = resolveSpanL0(
+      originalRequest,
+      cand.evidence?.quote,
+      cand.evidence?.start,
+      cand.evidence?.end
+    );
+    const quoteToVerify = l0.verified ? l0.matchedQuote : cand.evidence?.quote || '';
+    const l1 = checkPolarityL1(quoteToVerify, cand.description, cand.category);
+    const l3 = checkGroundingL3(quoteToVerify, cand.description);
+    const ambiguities = detectAmbiguity(quoteToVerify, cand.description);
+    return { cand, l0, l1, l3, ambiguities, matchedQuote: quoteToVerify };
+  });
+
+  // Step 7b: Call 2 — Isolated L2 Adversarial Semantic Verdict (only for items passing L0 & L1)
+  const verdictMap = new Map();
+  if (!degradedMode) {
+    const eligibleForL2 = preVerified
+      .filter((p) => p.l0.verified && p.l1.passed)
+      .map((p) => ({
+        id: p.cand.id,
+        matchedQuote: p.matchedQuote,
+        description: p.cand.description
+      }));
+
+    if (eligibleForL2.length > 0) {
+      const call2 = await runCall2AdversarialVerdict(eligibleForL2);
+      if (call2.ok) {
+        for (const v of call2.data.verdicts) {
+          verdictMap.set(v.id, v);
+        }
+      } else {
+        degradedMode = true;
+      }
+    }
+  }
+
+  // Step 8: Deterministic Rule-Table Classification
+  const classifiedItems = preVerified.map((p) => {
+    const l2Verdict = verdictMap.get(p.cand.id) || null;
+    const classification = classifyCandidate({
+      candidate: p.cand,
+      l0: p.l0,
+      l1: p.l1,
+      l2Verdict,
+      l3: p.l3,
+      ambiguities: p.ambiguities,
+      degradedMode
+    });
+
+    return {
+      id: p.cand.id,
+      category: p.cand.category,
+      description: p.cand.description,
+      priority: p.cand.priority,
+      status: classification.status,
+      reasonCode: classification.reasonCode,
+      reasonText: classification.reasonText,
+      ambiguousTerms: classification.ambiguousTerms || [],
+      isExclusion: Boolean(classification.isExclusion),
+      hideQuote: Boolean(classification.hideQuote),
+      origin: 'client_request',
+      evidence: {
+        quote: classification.hideQuote ? '' : p.l0.verified ? p.l0.matchedQuote : p.cand.evidence?.quote || '',
+        start: p.l0.verified ? p.l0.start : -1,
+        end: p.l0.verified ? p.l0.end : -1
+      },
+      verification: {
+        matchType: p.l0.matchType,
+        verified: p.l0.verified,
+        l1Passed: p.l1.passed,
+        l2Verdict: l2Verdict?.verdict || (degradedMode ? 'degraded_skipped' : 'not_evaluated'),
+        l3Passed: p.l3.passed
+      }
+    };
+  });
+
+  // Deterministic Conflict Detection (FR-15)
+  const conflicts = detectConflicts(classifiedItems);
+  stageTimings.verifyMs = Date.now() - tVerifyStart;
+
+  // Step 9: IMP-2 CAMRD (Context-Aware Missing Requirement Detection)
+  const tGapStart = Date.now();
+  const camrdResult = detectMissingRequirements({
+    originalRequest,
+    context: extraction.context,
+    classifiedItems
+  });
+
+  // Call 3: Optional Gap Contextualisation
+  const contextualisedMap = new Map();
+  let suggestions = [];
+  if (!degradedMode && camrdResult.missingEssentials.length > 0) {
+    const call3 = await runCall3GapContextualisation({
+      context: extraction.context,
+      missingEssentials: camrdResult.missingEssentials,
+      originalRequest
+    });
+    if (call3.ok) {
+      for (const cq of call3.data.contextualisedQuestions) {
+        contextualisedMap.set(cq.fieldId, cq.question);
+      }
+      suggestions = call3.data.suggestions || [];
+    }
+  }
+  stageTimings.gapMs = Date.now() - tGapStart;
+
+  // Steps 10-11: IMP-3 ICQP (Intelligent Client Question Prioritisation)
+  const confirmedItems = classifiedItems.filter((i) => i.status === REQUIREMENT_STATUS.CONFIRMED);
+  const unclearItems = classifiedItems.filter((i) => i.status === REQUIREMENT_STATUS.UNCLEAR);
+
+  const questions = prioritiseQuestions({
+    unclearItems,
+    missingEssentials: camrdResult.missingEssentials,
+    conflicts,
+    contextualisedMap,
+    confirmedItems
+  });
+
+  // Steps 12-13: Deterministic Brief & Checklist Compilation
+  const compiled = compileBrief({
+    context: extraction.context,
+    classifiedItems,
+    missingEssentials: camrdResult.missingEssentials,
+    questions,
+    assumptionLedger: []
+  });
+
+  // Signal flags for UI banners
+  const isLowSignal = confirmedItems.length === 0 && originalRequest.trim().length < 80;
+  const coversEssentials =
+    extraction.isProjectRequest &&
+    camrdResult.missingEssentials.length <= 2 &&
+    unclearItems.length === 0 &&
+    confirmedItems.length > 0;
+
+  stageTimings.totalMs = Date.now() - startedAt;
+
+  return {
+    analysisId,
+    requestHash,
+    originalRequest,
+    mode: degradedMode ? 'degraded_rules_only' : 'ai_verified',
+    provider: degradedMode ? 'rules_only' : activeProvider,
+    isProjectRequest: extraction.isProjectRequest,
+    nonProjectReason: extraction.nonProjectReason || null,
+    context: extraction.context,
+    flags: {
+      degradedMode,
+      isLowSignal,
+      coversEssentials
+    },
+    counts: {
+      confirmed: confirmedItems.length,
+      unclear: unclearItems.length,
+      missing: camrdResult.missingEssentials.length,
+      userConfirmed: 0,
+      questions: questions.length
+    },
+    items: classifiedItems,
+    conflicts,
+    missingEssentials: camrdResult.missingEssentials,
+    recommendedConsiderations: camrdResult.recommendedConsiderations,
+    suggestions,
+    questions,
+    brief: compiled.briefSections,
+    deliverablesChecklist: compiled.deliverablesChecklist,
+    markdown: compiled.markdown,
+    stageTimings
+  };
+}
