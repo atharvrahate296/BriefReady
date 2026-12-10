@@ -22,6 +22,9 @@ export default defineConfig(({ mode }) => {
       // vercel.json ships client/dist inside the Express function bundle.
       outDir: path.resolve(__dirname, 'dist'),
       emptyOutDir: true,
+      // The only chunk above the default 500 kB threshold is the lazy three.js
+      // scene (530 kB / ~132 kB gzip), which never blocks first paint.
+      chunkSizeWarningLimit: 600,
       rollupOptions: {
         output: {
           // Keep the initial entry chunk small: vendor code and the lazy-loaded

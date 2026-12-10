@@ -4,7 +4,7 @@
   "buildCommand": "npm run build",
   "functions": {
     "server.js": {
-      "includeFiles": ["client/dist/**"]
+      "includeFiles": "client/dist/**"
     }
   }
 }
