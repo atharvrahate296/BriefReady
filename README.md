@@ -34,6 +34,7 @@ It does not silently invent requirements. If the client never said it, BriefRead
 - [Testing](#testing)
 - [Known limitations](#known-limitations)
 - [Roadmap](#roadmap)
+- [Deploy on Vercel](#deploy-on-vercel)
 - [Documentation](#documentation)
 - [Team](#team)
 - [License](#license)
@@ -94,15 +95,16 @@ These invariants are enforced by deterministic code, not by prompt wording:
 - **Assumption Ledger** — every human decision requires a reason and is timestamped and traceable.
 - **One-click evidence highlighting** — jump from a claim to the exact sentence in the original request.
 - **Copy-ready output** — clean Markdown/plain text for the brief, checklist, and client questions, with a selectable fallback if clipboard access is denied.
-- **Privacy by default** — no database, no request logging, no persistence. An opt-in local draft is the only storage.
+- **Privacy controls** — analysis requests are not persisted unless a signed-in user explicitly saves a brief; account records and saved briefs are user-scoped in MongoDB.
 - **Graceful degradation** — if AI providers fail, the app falls back to a deterministic rules-only mode and clearly says so.
+- **Accounts and saved briefs** — JWT sign-in, user-scoped saved briefs, and optional per-request Gemini keys.
 - **Responsive workspace** — a two-pane desktop review view and a segmented mobile view.
 
 ## How it works
 
 ```
 Browser (React 19 + Vite)
-   │  POST /api/analyze  { requestText }
+   │  POST /api/analyze  { requestText } + Bearer JWT
    ▼
 Express API (server/index.js)
    │
@@ -148,13 +150,13 @@ L2 is never shown the original request, only the verified quotation — so it ca
 
 | Layer | Technology | Why |
 | :--- | :--- | :--- |
-| Frontend | React 19, Vite, lucide-react | Fast two-pane review workspace with no heavy UI framework. |
+| Frontend | React 19, Vite, react-router-dom, lucide-react, Three.js | Routed marketing and workspace UI plus a fast review surface with no heavy framework. |
 | Styling | Plain CSS (neo-brutalist design system) | Zero build complexity; status always encoded by icon + label + colour. |
 | Backend | Node.js, Express 4 | Single deployable service that keeps API keys server-side. |
+| Auth & persistence | JWT (`jsonwebtoken`), `bcryptjs`, MongoDB via Mongoose | User-scoped sessions and opt-in saved briefs, with an in-memory fallback for development. |
 | Validation | Ajv + JSON Schema | Strict validation at both the AI boundary and the HTTP boundary. |
 | AI providers | Google Gemini and/or OpenAI | JSON-schema structured output at `temperature: 0`, no tools, no browsing. |
-| Testing | Vitest, Supertest | Unit, invariant, pipeline, and API integration tests. |
-| Persistence | None (opt-in `localStorage` only) | Privacy: client request text is never stored server-side. |
+| Testing | Vitest, Supertest, Testing Library, jsdom | Unit, invariant, pipeline, API, auth, and UI tests. |
 
 ## Project structure
 
@@ -163,14 +165,17 @@ L2 is never shown the original request, only the verified quotation — so it ca
 ├── client/                     React single-page application
 │   ├── index.html
 │   ├── vite.config.js          Dev server on :3000, proxies /api → :3001
-│   ├── src/
-│   │   ├── main.jsx
-│   │   ├── App.jsx             Workspace, tabs, ledger, highlighting, copy
-│   │   ├── utils/
-│   │   │   └── briefHelpers.js Client-side brief compiler and copy formatters
-│   │   └── styles/
-│   │       └── neoBrutalism.css
-│   └── dist/                   Production build (generated)
+│   └── src/
+│       ├── main.jsx
+│       ├── App.jsx             Router shell and protected routes
+│       ├── components/         Navbar, Footer, modals, 3D hero scene
+│       ├── context/            AuthContext (JWT session state)
+│       ├── pages/              Home, Features, How It Works, Workspace,
+│       │                       Saved Briefs, Sign In, Register
+│       ├── utils/
+│       │   └── briefHelpers.js Client-side brief compiler and copy formatters
+│       └── styles/
+│           └── neoBrutalism.css
 │
 ├── server/                     Express API and deterministic core
 │   ├── index.js                App factory, routes, security headers, static serving
@@ -183,7 +188,10 @@ L2 is never shown the original request, only the verified quotation — so it ca
 │   ├── camrd.js                Context-aware missing-requirement detection
 │   ├── icqp.js                 Question scoring and prioritisation
 │   ├── conflictDetector.js     Quantity conflict detection
-│   └── briefCompiler.js        Deterministic brief and checklist compiler
+│   ├── briefCompiler.js        Deterministic brief and checklist compiler
+│   ├── auth.js                 Register/login handlers and JWT middleware
+│   ├── db.js                   MongoDB connection with in-memory fallback
+│   └── models.js               Mongoose User and BriefRecord schemas
 │
 ├── shared/                     Code shared by client, server, and tests
 │   ├── schemas.js              Ajv schemas for every AI call and API input
@@ -193,17 +201,21 @@ L2 is never shown the original request, only the verified quotation — so it ca
 │
 ├── tests/                      Vitest + Supertest suites
 │   ├── api.test.js
+│   ├── auth_briefs.test.js
+│   ├── auth_ui.test.js
 │   ├── egrv.test.js
 │   └── camrd_icqp.test.js
 │
 ├── docs/                       Extended documentation
 │   ├── ARCHITECTURE.md
-│   └── API.md
+│   ├── API.md
+│   └── context.md
 │
 ├── .env.example
 ├── package.json
+├── server.js                   Vercel entry point (exports the Express app)
+├── vercel.json                 Vercel build, function, and SPA rewrite config
 ├── vitest.config.js
-├── PROJECT_BUILD_PLAN.md       Original engineering blueprint
 ├── LICENSE.md
 └── README.md
 ```
@@ -240,14 +252,22 @@ A minimal development configuration:
 
 ```env
 PORT=3001
+VITE_PORT=3000
 NODE_ENV=development
+JWT_SECRET=replace-with-a-long-random-secret
 
 PRIMARY_PROVIDER=gemini
 GEMINI_API_KEY=your-gemini-key-here
 GEMINI_MODEL=gemini-2.5-flash
+
+# MongoDB Atlas — Connect -> Drivers -> Node.js
+MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/briefready?retryWrites=true&w=majority
+MONGODB_DB_NAME=briefready
 ```
 
-> **Why `PORT=3001`?** In development, Vite serves the UI on port **3000** and proxies `/api` requests to **3001**. If both processes try to use 3000, the dev server and API collide. In production (`npm start`), the Express server serves both the API and the built UI on `PORT`, so any free port works.
+> **MongoDB is required for production.** In development, an empty `MONGODB_URI` enables the in-memory store; if a configured MongoDB connection fails, the API stops instead of pretending data was persisted. `GET /api/health` reports the active storage mode.
+
+> **Ports:** Vite proxies `/api` to `API_PORT`, or `PORT` when `API_PORT` is unset. The UI defaults to port **3000**, except it uses **3001** when the API is configured on **3000**. Set `VITE_PORT` to choose another UI port; the two ports must differ.
 
 ### 3. Run in development
 
@@ -257,9 +277,9 @@ npm run dev
 
 | Service | URL |
 | :--- | :--- |
-| Web UI (Vite) | http://localhost:3000 |
-| API (Express) | http://localhost:3001 |
-| Health check | http://localhost:3001/api/health |
+| Web UI (Vite) | http://localhost:3000 (or `VITE_PORT`) |
+| API (Express) | http://localhost:3001 (or `API_PORT` / `PORT`) |
+| Health check | `http://localhost:<API_PORT>/api/health` |
 
 `npm run dev` starts both processes with colour-coded logs (`API` in cyan, `UI` in yellow). Edit files and both sides reload automatically.
 
@@ -279,19 +299,22 @@ curl http://localhost:3001/api/health
 ```
 
 ```json
-{ "status": "ok", "providerConfigured": true, "persistence": "none" }
+{ "status": "ok", "providerConfigured": true, "storageMode": "mongodb", "persistence": "mongodb_opt_in" }
 ```
 
 If `providerConfigured` is `false`, the app will still run, but only in degraded mode.
 
 ## Environment variables
 
-All variables are optional; the defaults below are the values the code falls back to.
+Set the required production variables (`JWT_SECRET` and `MONGODB_URI`); other values use the defaults below.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `PORT` | `3001` | HTTP port for the Express server. Use `3001` in development. |
+| `PORT` | `3001` | HTTP port for Express; `API_PORT` overrides it. |
+| `API_PORT` | `PORT` or `3001` | Explicit API port when you want to keep `PORT` for a deployment platform. |
+| `VITE_PORT` | `3000` (or `3001` when API uses `3000`) | Vite UI port; must differ from the API port. |
 | `NODE_ENV` | — | Informational environment label. |
+| `JWT_SECRET` | random per process in development | Secret used to sign sessions; set a stable long random value to preserve sessions across restarts and always set it in production. |
 | `PRIMARY_PROVIDER` | `gemini` | `gemini` or `openai`. Determines provider order; the other configured provider becomes the fallback. |
 | `GEMINI_API_KEY` | — | Enables the Gemini adapter. |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model ID. Must support JSON-schema structured output. |
@@ -301,6 +324,8 @@ All variables are optional; the defaults below are the values the code falls bac
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Rate-limit window in milliseconds. |
 | `RATE_LIMIT_MAX_REQUESTS` | `30` | Maximum analyses per IP per window. |
 | `PROVIDER_TIMEOUT_MS` | `45000` | Hard timeout for a single provider call. |
+| `MONGODB_URI` | — | MongoDB Atlas connection string (`mongodb+srv://...`). Empty uses memory in development; a configured but unreachable database prevents startup. Required in production. |
+| `MONGODB_DB_NAME` | `briefready` | Database name used only when `MONGODB_URI` does not already include one in its path. |
 
 > **Note:** the API input schema in `shared/schemas.js` also declares a 25,000-character maximum. If you raise `MAX_REQUEST_CHARS`, update that schema too.
 
@@ -322,12 +347,18 @@ At least one provider key enables **AI-verified mode**. With both keys set, the 
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Service status, whether a provider is configured, and the persistence policy. |
-| `GET` | `/api/example` | Returns the illustrative bakery request used by the "Load example" button. |
-| `POST` | `/api/analyze` | Runs the full analysis pipeline and returns an `AnalysisResult`. |
+| `GET` | `/api/health` | Public service status and active storage mode. |
+| `POST` | `/api/auth/register`, `/api/auth/login` | Create an account or sign in; returns a JWT and safe user profile. |
+| `GET` | `/api/auth/me` | Returns the signed-in user. Requires a Bearer JWT. |
+| `GET` | `/api/example` | Returns the sample request. Requires a Bearer JWT. |
+| `POST` | `/api/analyze` | Runs analysis. Requires a Bearer JWT. |
+| `POST` | `/api/settings/test-gemini` | Tests a user-supplied Gemini API key/model. Requires a Bearer JWT. |
+| `GET`, `POST` | `/api/briefs` | Read and manage only the signed-in user's saved briefs. Requires a Bearer JWT. |
+| `DELETE` | `/api/briefs/:id` | Delete one of the signed-in user's saved briefs. Requires a Bearer JWT. |
 
 ```bash
 curl -X POST http://localhost:3001/api/analyze \
+  -H "Authorization: Bearer <JWT_FROM_SIGN_IN>" \
   -H "Content-Type: application/json" \
   -d '{
     "requestText": "We need a website with Home and Contact pages. No blog. Launch by 15 March."
@@ -335,6 +366,8 @@ curl -X POST http://localhost:3001/api/analyze \
 ```
 
 The response contains the four-state items, conflicts, missing essentials, ranked questions, the compiled brief, the deliverables checklist, Markdown export, and stage timings. See **[docs/API.md](docs/API.md)** for the full request/response reference and error codes.
+
+`POST /api/analyze` also accepts optional `X-Gemini-API-Key` and `X-Gemini-Model` headers to use a user-supplied Gemini key for that request.
 
 ## Privacy, security, and trust boundaries
 
@@ -348,7 +381,8 @@ BriefReady is built around three zones with different trust levels.
 
 Additional measures:
 
-- **No persistence.** Request text is never written to a database or file. Only a truncated SHA-256 hash and a random analysis ID are returned.
+- **Protected workspace.** Analyzer and saved-brief routes require a verified JWT; analysis and example APIs enforce the same requirement server-side.
+- **Scoped persistence.** Account passwords are stored as bcrypt hashes; saved briefs are associated with their owner. Analysis input is not persisted unless explicitly saved as a brief.
 - **Opt-in local draft.** The browser can save the current request to `localStorage` only when you enable the toggle. A one-click clear removes it.
 - **Rate limiting.** In-memory sliding windows per IP prevent abuse (`429` with `Retry-After` seconds in the message).
 - **Security headers.** `Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
@@ -364,6 +398,8 @@ npm test
 The suite runs with Vitest and covers:
 
 - **API integration** (`tests/api.test.js`) — health, example, empty input, degraded end-to-end analysis, non-project detection, and prompt-injection resistance.
+- **Authentication and persistence** (`tests/auth_briefs.test.js`) — registration, sign-in, session validation, protected content, and user-scoped brief ownership.
+- **Protected routes** (`tests/auth_ui.test.js`) — unauthenticated workspace visits redirect to sign-in.
 - **Verification invariants** (`tests/egrv.test.js`) — exact/normalised/fuzzy span resolution, fabricated quotes, negation mismatch, dropped conditions, optional features, ungrounded numbers and actors, and the rule that no item becomes `Confirmed` without passing every gate.
 - **Gaps and questions** (`tests/camrd_icqp.test.js`) — exclusion handling, delegation questions, the 8-question cap, ranking, dependency ordering, and `To be confirmed` placeholders in the compiled brief.
 
@@ -375,8 +411,9 @@ Tests do not call external AI providers; pipeline tests use `forceDegraded: true
 - **L2 depends on a provider.** Without an API key, semantic entailment cannot run, so nothing is confirmed in degraded mode.
 - **Conflict detection is narrow.** It compares typed quantities within the same requirement category; it does not reason about arbitrary logical contradictions.
 - **Rate limits are per process.** They live in memory and reset on restart; multi-instance deployments would need a shared store.
-- **No authentication.** The app is designed as a single-user local or demo deployment.
-- **Evaluation harness not included.** The build plan defines a 70-item synthetic benchmark and metrics (UCRR, EQVR, SESR, FCR); those are design targets, not scripts shipped in this repository.
+- **JWT secret management.** Set a stable, long random `JWT_SECRET` to preserve sessions across restarts; production startup requires it.
+- **Development fallback.** When no MongoDB URI is configured outside production, the in-memory store is temporary and loses data on restart.
+- **Evaluation harness not included.** The roadmap targets a 70-item synthetic benchmark and metrics (UCRR, EQVR, SESR, FCR); those are design targets, not scripts shipped in this repository.
 - **Export formats.** Copy-to-clipboard and Markdown text are supported; PDF export and revision comparison are not implemented.
 - **English-oriented lexicons.** Deterministic cue detection is tuned for English client requests.
 
@@ -390,24 +427,46 @@ Tests do not call external AI providers; pipeline tests use `forceDegraded: true
 - Pluggable provider adapters beyond Gemini and OpenAI.
 - Accessibility audit to WCAG 2.2 AA with automated checks in CI.
 
+## Deploy on Vercel
+
+This repository is configured for a single Vercel project. `server.js` is the Express entry point, and `vercel.json` builds the Vite client, runs the API as one Vercel Function, and rewrites non-API routes to the SPA.
+
+1. Import the repo at [vercel.com/new](https://vercel.com/new).
+2. Keep **Root Directory** at the repository root.
+3. Use **Framework Preset: Express** (already set in `vercel.json`).
+4. Set these environment variables in **Project → Settings → Environment Variables**:
+
+```env
+NODE_ENV=production
+JWT_SECRET=your-long-random-secret
+MONGODB_URI=mongodb+srv://...
+MONGODB_DB_NAME=briefready
+PRIMARY_PROVIDER=gemini
+GEMINI_API_KEY=your-gemini-key
+GEMINI_MODEL=gemini-2.5-flash
+```
+
+5. Deploy, then verify `https://<project>.vercel.app/api/health`.
+
+Notes:
+
+- MongoDB Atlas is required; the in-memory fallback is not durable on serverless.
+- Rate limits are per function instance, not global.
+- Vercel Functions have a 300-second default duration; the provider timeout remains 45 seconds per call.
+- Do not add secrets with a `VITE_` prefix — those are exposed to the browser.
+
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Module map, pipeline internals, verification gates, CAMRD taxonomy, ICQP scoring, frontend state, failure handling, and extension guides. |
-| **[docs/API.md](docs/API.md)** | Endpoint reference, request/response schemas, field tables, example payloads, and error handling. |
-| **[PROJECT_BUILD_PLAN.md](PROJECT_BUILD_PLAN.md)** | The original engineering blueprint, scope, invariants, and hackathon judging alignment. |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Module map, pipeline internals, verification gates, CAMRD taxonomy, ICQP scoring, frontend state, auth/persistence, failure handling, and extension guides. |
+| **[docs/API.md](docs/API.md)** | Endpoint reference, request/response schemas, auth, field tables, example payloads, and error handling. |
+| **[docs/context.md](docs/context.md)** | Self-contained product and technical specification, including invariants, implementation status, and next steps. |
 | **[LICENSE.md](LICENSE.md)** | MIT license. |
 
 ## Team
 
-Built by **Team Wandenreich**:
-
-| Member | Role |
-| :--- | :--- |
-| **Rohan Kokatare** | Team Lead — Product & Requirements |
-| **Krushnansh Meher** | Frontend & UX Engineering |
-| **Atharv Rahate** | Backend & AI Pipeline Engineering |
+**Team Wandenreich** — Rohan Kokatare (Team Lead, Product & Requirements), Krushnansh Meher (Frontend & UX Engineering), Atharv Rahate (Backend & AI Pipeline Engineering).
 
 ## License
 

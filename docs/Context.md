@@ -1,0 +1,289 @@
+# BriefReady — Project Context & Technical Specification
+
+> **Purpose of this document:** This file provides a complete, self-contained technical and product specification of **BriefReady** so any developer or AI assistant can immediately understand the problem it solves, its scope and objectives, its exact current implementation, and what needs to be done next.
+
+---
+
+## 1. Project Identity
+
+- **Name:** BriefReady (*"The brief that shows its receipts."*)
+- **Tagline:** Evidence-Grounded AI Requirement Intelligence System
+- **Team:** Team Wandenreich
+  - **Rohan Kokatare** — Team Lead (Product & Requirements)
+  - **Krushnansh Meher** — Frontend & UX Engineering
+  - **Atharv Rahate** — Backend & AI Pipeline Engineering
+- **License:** MIT (`LICENSE.md`)
+- **Repository Root:** `c:\Users\victus\Documents\Hackathons\Hackwithpune`
+
+---
+
+## 2. The Problem It Solves
+
+Freelancers, agencies, and product engineers frequently receive project requests as unstructured, rushed emails or chat messages. A single paragraph often mixes:
+- **Confirmed deliverables** (e.g., *"Home, Menu, and Contact pages with a contact form"*)
+- **Explicit exclusions** (e.g., *"We do not need a blog or online payments right now"*)
+- **Conditional or dependent commitments** (e.g., *"launch by 15 March if all copy is ready on time"*, *"designer will send the logo by Friday"*)
+- **Vague, unmeasured qualifiers** (e.g., *"modern"*, *"quickly"*, *"simple"*, *"scalable"*)
+- **Omitted essential decisions** (e.g., no budget ceiling, no content ownership, no acceptance criteria)
+
+Standard LLM summarizers silently fill these gaps with plausible-sounding assumptions, drop conditions or negations, and present guesses alongside real client statements. Teams then quote the wrong scope and discover missing decisions weeks into delivery.
+
+**BriefReady's core job** is to strictly separate **what the client confirmed**, **what they said vaguely/conditionally**, and **what they never decided**—and keep that separation auditable all the way into the final brief, deliverables checklist, and client follow-up questions.
+
+---
+
+## 3. Scope, Objectives & Core Invariants
+
+### 3.1 Product Mandate
+Given **one pasted client project request**, BriefReady produces:
+1. **An editable draft brief** where unresolved fields explicitly render as `To be confirmed`.
+2. **A deliverables checklist** split into `Confirmed` vs. `Provisional (To be confirmed)`.
+3. **Prioritised client questions** (hard-capped at **8**), ranked by scope/cost/delivery impact.
+4. **An Assumption Ledger** recording every human edit or acceptance with a mandatory reason and timestamp.
+
+### 3.2 The Four Requirement States
+Every requirement or decision is classified into exactly one of four states (always encoded with **icon + text label + colour**):
+1. **`confirmed` (`Confirmed`)** — Explicitly stated by the client and passed **all** deterministic and semantic verification gates.
+2. **`unclear` (`Unclear`)** — Mentioned in the request, but vague, conditional, optional, contradicted, ungrounded, unlocated, or unverified (e.g., in degraded rules-only mode).
+3. **`missing` (`Missing`)** — An essential domain decision absent from the request (detected by CAMRD). Always labelled *Not stated by client*.
+4. **`user_confirmed` (`User-confirmed`)** — A human edited or accepted an item/gap in the UI and recorded it in the Assumption Ledger. Never inherits client authority.
+
+### 3.3 Six Non-Negotiable System Invariants
+Enforced structurally by deterministic code (not prompt instructions):
+1. **No `Confirmed` item without verified evidence:** Every `Confirmed` item must resolve to a verbatim span in `originalRequest` and pass all verification gates (L0–L3 + ambiguity).
+2. **No `Confirmed` item contradicted by a negation or condition:** Negations become confirmed exclusions (`EXCLUSION_CONFIRMED`); conditionals that drop their condition are demoted to `Unclear`.
+3. **No system text inside a client quotation:** `Client wrote:` blocks only render verified verbatim substrings of `originalRequest` (`hideQuote: true` if unlocated).
+4. **No `Missing` item attributed to the client:** Missing items are always `Not stated by client` (`origin: 'system_gap_check'`).
+5. **A user edit never inherits client authority:** Edits/acceptances become `user_confirmed` (`Edited by you` / `You added`) and live in the Assumption Ledger.
+6. **Insufficient evidence always resolves to `Unclear`:** Every verification gate can only demote, never promote.
+
+---
+
+## 4. Technical Specification
+
+### 4.1 Architecture Overview
+BriefReady is a **single deployable Node.js service** (`server/index.js`) using Express 4:
+- In **development**, Vite runs on `:3000` and proxies `/api/*` to Express on `:3001`.
+- In **production**, `npm run build` compiles the React 19 SPA into `client/dist/`, and Express serves both `/api/*` routes and the static SPA fallback (`GET *`).
+- On **Vercel**, `server.js` exports the Express app as a single function, `vercel.json` builds the SPA into Vercel's static output and rewrites non-API routes to `index.html`, and MongoDB Atlas stores users and saved briefs.
+- Shared JSON Schemas, enums, lexicons, and versioned domain templates live in `shared/` so the API boundary, AI provider boundary, frontend, and test suite share a single source of truth.
+
+### 4.2 Tech Stack & Dependencies (`package.json`)
+- **Runtime:** Node.js (`>=18`, ESM `"type": "module"`)
+- **Backend:** `express` (`^4.21.2`), `dotenv` (`^16.4.7`), `ajv` (`^8.17.1`)
+- **Auth & Persistence (Optional):** `mongoose` (`^9.13.3`), `bcryptjs` (`^3.0.3`), `jsonwebtoken` (`^9.0.3`)
+- **Frontend:** `react` (`^19.0.0`), `react-dom` (`^19.0.0`), `react-router-dom` (`^7.18.7`), `lucide-react` (`^0.475.0`), `three` (`^0.187.0`), Vite (`@vitejs/plugin-react`), plain CSS neo-brutalist design system (`client/src/styles/neoBrutalism.css`)
+- **Testing:** `vitest` (`^3.0.5`), `supertest` (`^7.0.0`), `@testing-library/react` (`^16.2.0`), `jsdom` (`^26.0.0`)
+
+### 4.3 End-to-End 15-Step Analysis Pipeline (`server/pipeline.js`)
+
+#### Stage 1: Input Guard & Freeze (`server/inputGuard.js`)
+- Validates request body against `AnalysisInputSchema` (`requestText` 1–25,000 chars, optional `forceDegraded` boolean, optional `idempotencyKey` ≤ 128 chars, `additionalProperties: false`).
+- Rejects whitespace-only input (`400`), oversized input > `MAX_REQUEST_CHARS` (`413`), and control characters other than `\n`, `\r`, `\t` (`400`).
+- Enforces sliding-window per-IP rate limiting (`RATE_LIMIT_WINDOW_MS` = 60,000 ms, `RATE_LIMIT_MAX_REQUESTS` = 30).
+- Freezes `originalRequest` (UTF-16 offset base) and computes `requestHash` (first 16 hex chars of SHA-256) and `analysisId` (`an_` + 12 hex chars).
+
+#### Stage 2: Context & Candidate Extraction (`server/aiProvider.js` / `server/rulesFallbackExtractor.js`)
+- **AI Call 1 (`Call1ExtractionSchema`):** Detects `isProjectRequest`, `context` (`domains` [1–3 from `web`, `mobile`, `software_api`, `design`, `ai_ml`, `general`], `projectShape`, `deliveryModel`, `confidence`), and up to 40 `candidates` with `id`, `category` (`deliverable`, `feature`, `constraint`, `date`, `responsibility`, `exclusion`, `budget`, `quality`), `description`, `priority` (`must`, `should`, `could`), and `evidence` (`quote`, `start`, `end`).
+- **Degraded Rules-Only Fallback:** If `forceDegraded: true`, no API key is configured, or all providers fail, `extractCandidatesRulesOnly` splits text into up to 25 sentences and extracts candidates using keyword heuristics and domain regexes.
+
+#### Stage 3: IMP-1 — Evidence-Grounded Requirement Verification (`server/verification/egrv.js`)
+Every candidate passes through sequential demote-only gates:
+- **Gate A (Schema & Range):** Strict Ajv validation, `0 <= start < end <= length`, `quote.length >= 4`.
+- **L0 — Span Resolution (`resolveSpanL0`):**
+  1. Exact match at claimed `[start, end]` (`exact_offset`)
+  2. Document-wide exact `indexOf` (`exact_document`)
+  3. Normalized search (curly quotes/apostrophes, dashes, whitespace, case) with UTF-16 index map (`normalized`)
+  4. Token-anchored fuzzy sentence alignment (≥ 6 tokens, Jaccard similarity ≥ 0.90) (`fuzzy_sentence`)
+  5. Failure → `unlocated` → demoted to `unclear` (`UNLOCATED`), `hideQuote: true`.
+- **L1 — Polarity, Condition, Optionality & Quantifier (`checkPolarityL1`):**
+  - Uses `shared/lexicons.js` (`NEGATION_CUES`, `CONDITION_CUES`, `OPTIONALITY_CUES`, `QUANTIFIER_CUES`).
+  - Catches negation mismatches, dropped conditions (e.g., dropping *"if copy is ready"*), optionality framing (*"nice to have"* → `OPTIONAL_FEATURE`), and dropped quantifiers. Allows confirmed exclusions when both quote and claim are negated / `category === 'exclusion'`.
+- **Call 2 — Isolated L2 Adversarial Semantic Verdict (`Call2VerdictSchema`):**
+  - Runs only for items passing L0 and L1 (skipped in degraded mode).
+  - Sees **only** `{ id, quote, claim }`—never `originalRequest`.
+  - Must return `verdict: 'entails'` with `addedContent: []`. Anything else (`partial`, non-empty `addedContent`, `contradicts`, `unsupported`) demotes to `unclear`.
+- **L3 — Grounding (`checkGroundingL3`):**
+  - Verifies that numbers, months/weekdays, and actor tokens (`client`, `developer`, `designer`, `admin`, etc. via `GROUNDING_SYNONYMS`) in the claim appear in the quote.
+- **Ambiguity Detection (`detectAmbiguity`):**
+  - Flags `VAGUE_QUALIFIERS` (*modern*, *simple*, *quickly*, *scalable*, *ASAP*, *etc.*) with actionable clarification prompts (`AMBIGUOUS_QUALIFIER`).
+- **Deterministic Rule Table (`classifyCandidate`):**
+  - The **only** code path that can assign `confirmed` (`VERIFIED_STATEMENT` or `EXCLUSION_CONFIRMED`). In degraded mode, items passing L0/L1 become `unclear` with `DEGRADED_RULE_BASED`.
+
+#### Stage 4: Conflict Detection (`server/conflictDetector.js`)
+- Groups non-exclusion items by `category` and extracts typed quantities (`pages`, `weeks`, `days`, `months`, `hours`, `users`, `screens`, `revisions`, currency symbols/codes).
+- When two items in the same category share a unit with different values (e.g., `"2 weeks"` vs `"6 weeks"`), both are demoted to `unclear` (`CONFLICTING_REQUIREMENTS`) and a conflict card (`CONF-n`) with a disambiguating question is created.
+
+#### Stage 5: IMP-2 — Context-Aware Missing Requirement Detection (`server/camrd.js`)
+- Uses `TAXONOMY_VERSION = '1.0.0'` in `shared/domainTemplates.js` across 6 domains (`general`, `web`, `mobile`, `software_api`, `design`, `ai_ml`).
+- Unions templates for up to 3 detected domains + `general`, deduplicating by `fieldId`.
+- Checks `originalRequest` + confirmed items against `exclusionPatterns` (treated as addressed), `presencePatterns` (treated as addressed), and `delegationPatterns` (still a gap, uses narrower delegation question).
+- Triages gaps by tier: `essential` → `missingEssentials`; `recommended` → `recommendedConsiderations`; `optional` → omitted.
+- **Call 3 (`Call3GapContextSchema`):** Optionally rephrases essential gap questions for the specific project and may add up to 3 non-mandatory `suggestions`.
+
+#### Stage 6: IMP-3 — Intelligent Client Question Prioritisation (`server/icqp.js`)
+- Combines questions from `missingEssentials`, `conflicts`, and `unclear` items.
+- Scores each question `0–3` across **7 weighted factors**:
+  - `scope` (1.4), `deliveryDependency` (1.3), `reworkRisk` (1.3), `acceptance` (1.2), `deadline` (1.2), `budget` (1.1), `implementationUncertainty` (1.0).
+  - Conflict questions receive a +2 bonus and are forced to `P0 Critical`.
+- **Suppression:** Drops questions whose content is already covered by a confirmed item (token Jaccard ≥ 0.75).
+- **Deduplication:** Merges by `fieldId` or Jaccard ≥ 0.75, keeping the higher score and unioning `linkedItemIds`.
+- **Cap & Ordering:** Guarantees up to 8 essentials, caps total at **≤ 8 questions**, orders prerequisites before dependents (`dependsOn` → `conditional: true`), and assigns `rank` and `displayId` (`Q-01`..`Q-08`).
+
+#### Stage 7: Deterministic Brief & Checklist Compilation (`server/briefCompiler.js`, `client/src/utils/briefHelpers.js`)
+- Compiles `brief` (`overview`, `confirmedRequirements`, `confirmedExclusions`, `needsClarification`, `missingDecisions`, `userDecisions`, `assumptionLedger`), `deliverablesChecklist` (`confirmed` vs `provisional`), and `markdown`.
+- Unresolved fields always render as `To be confirmed`.
+- `client/src/utils/briefHelpers.js` recomputes the client-ready Markdown brief and checklist live in the browser when the user makes edits or adds Assumption Ledger entries.
+
+### 4.4 AI Provider Layer (`server/aiProvider.js`)
+- Supports **Gemini** (`GEMINI_API_KEY`, default model `gemini-2.5-flash`, `.env.example` also references `gemini-4-hydrogen`) and **OpenAI** (`OPENAI_API_KEY`, default `gpt-4o-mini`), ordered by `PRIMARY_PROVIDER` (default `gemini`).
+- All calls run at `temperature: 0`, JSON-Schema structured output, no tools, no browsing, and `PROVIDER_TIMEOUT_MS` (default 45,000 ms).
+- `toGeminiSchema` strips tight JSON Schema bounds (`minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, `additionalProperties`) for Gemini's FSM compiler while keeping strict Ajv validation on the server.
+- Includes 1 schema-repair retry with Ajv error paths, 429/503 retry/model fallback (`gemini-2.5-flash`), secondary provider failover, and automatic degraded rules-only fallback.
+
+### 4.5 Authentication & Optional MongoDB Persistence (`server/auth.js`, `server/db.js`, `server/models.js`)
+- **Zero-config fallback:** If `MONGODB_URI` is empty or `NODE_ENV === 'test'`, `server/db.js` falls back to an in-memory store (`memoryUsers`, `memoryBriefs`). A configured but unreachable database fails startup instead of silently losing data. `GET /api/health` reports `storageMode` (`mongodb` | `memory_fallback`) and `persistence` (`mongodb_opt_in` | `memory_opt_in`).
+- **Auth (`server/auth.js`):** Password hashing with `bcryptjs`, 7-day JWTs signed with `JWT_SECRET`. Production startup fails without `JWT_SECRET`; development generates a random per-process secret, so sessions do not survive restarts unless you set one.
+- **Mongoose Models (`server/models.js`):**
+  - `UserModel`: `name`, `email` (unique, lowercase), `passwordHash`, `role` (`user` | `admin`).
+  - `BriefRecordModel`: user-scoped (`userId` indexed) saved brief snapshot (`projectTitle`, `rawPrompt`, `domains`, `targetDeadline`, `budget`, `definitionOfDone`, `counts`, `confirmedSummary`, `questions`, `assumptionLedger`).
+
+### 4.6 API Endpoints (`server/index.js`)
+| Method | Endpoint | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/health` | No | Service status, `providerConfigured`, `storageMode`, `persistence`. |
+| `GET` | `/api/example` | JWT | Returns illustrative Hearth & Crumb bakery client request. |
+| `POST` | `/api/analyze` | JWT | Runs the 15-step pipeline and returns `AnalysisResult`. Accepts optional `X-Gemini-API-Key` / `X-Gemini-Model` headers. |
+| `POST` | `/api/auth/register` | No | Creates user account and returns `{ token, user }`. |
+| `POST` | `/api/auth/login` | No | Authenticates user and returns `{ token, user }`. |
+| `GET` | `/api/auth/me` | JWT | Returns current authenticated user profile. |
+| `POST` | `/api/settings/test-gemini` | JWT | Validates a user-supplied Gemini key/model. |
+| `GET` | `/api/briefs` | JWT | Lists up to 30 saved briefs owned by `req.user.id`. |
+| `POST` | `/api/briefs` | JWT | Saves a brief snapshot for `req.user.id`. |
+| `DELETE` | `/api/briefs/:id` | JWT | Deletes a brief owned by `req.user.id` (`404` if not found/not owner). |
+
+### 4.7 Frontend (`client/src/App.jsx` and `client/src/pages/`)
+- **Routing & Auth:** `App.jsx` hosts the router. Public pages are Home, Features, How It Works, Sign In, and Register; `/workspace` and `/briefs` are protected and redirect unauthenticated visitors to `/signin`. `AuthContext` stores the JWT at `briefready_auth_token_v1`.
+- **Input View:** Single textarea, illustrative example loader, pre-analysis external-AI disclosure, opt-in `localStorage` draft toggle (`briefready_optin_draft_v1`), named-stage loading indicator (*"Reading the request… Checking quotes… Finding missing decisions…"*).
+- **Two-Pane Desktop (40/60) & Mobile Segmented View (`WorkspacePage.jsx`):**
+  - **Left Pane:** Immutable `originalRequest` with interactive evidence highlighting and scroll-to-span (`Show in request`).
+  - **Right Pane:** 4 tabs — `requirements` (with status filter: all / confirmed / unclear / missing / user_confirmed), `brief` (structured brief + deliverables checklist + raw Markdown toggle), `questions` (≤ 8 ranked questions with dominant factor & priority band), and `ledger` (Assumption Ledger).
+- **Human Edits & Provenance:** Inline editing/acceptance modal requiring a mandatory reason, creating `user_confirmed` entries and timestamped Assumption Ledger records.
+- **Auth & Saved Briefs UI:** Sign-in / Register pages, API settings modal, Save Brief action, and Saved Briefs page to reload or delete past briefs.
+- **Copy/Export:** Copy buttons for Brief, Checklist, and Questions with a selectable textarea fallback if clipboard access is denied.
+
+### 4.8 Security & Trust Boundaries
+- **Browser (Untrusted):** No API keys; escapes all text (no `dangerouslySetInnerHTML`); pre-analysis disclosure.
+- **Express Server (Trusted):** Sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy`; enforces 64kb JSON body limit, rate limiting, and never logs request text or echoes input/stack traces on error.
+- **AI Provider (Untrusted Output):** Client text is delimited inside `<CLIENT_REQUEST>` tags; models have zero tools/browsing; outputs are Ajv-validated and gated by deterministic EGRV code.
+
+---
+
+## 5. Repository Structure
+
+```text
+.
+├── client/
+│   ├── index.html
+│   ├── vite.config.js               # Dev server :3000, proxies /api -> API port
+│   └── src/
+│       ├── main.jsx
+│       ├── App.jsx                  # Router shell, public and protected routes
+│       ├── components/              # Navbar, Footer, modals, 3D hero scene
+│       ├── context/AuthContext.jsx  # JWT session state and auth actions
+│       ├── pages/                   # Home, Features, How It Works, Workspace,
+│       │                            # Saved Briefs, Sign In, Register
+│       ├── styles/neoBrutalism.css  # Neo-brutalist UI and responsive styles
+│       └── utils/briefHelpers.js    # Client-side brief/checklist/questions formatters
+├── server/
+│   ├── index.js                     # Express app factory, security headers, routes, SPA fallback
+│   ├── inputGuard.js                # Ajv input validation, rate limiting, SHA-256 hash, freeze
+│   ├── pipeline.js                  # 15-step pipeline orchestrator
+│   ├── aiProvider.js                # Gemini & OpenAI adapters, repair, retry, fallback
+│   ├── rulesFallbackExtractor.js    # Deterministic rules-only extractor (degraded mode)
+│   ├── verification/egrv.js         # L0 span, L1 polarity, L3 grounding, ambiguity, rule table
+│   ├── conflictDetector.js          # Typed quantity conflict detector
+│   ├── camrd.js                     # Context-aware missing requirement detection
+│   ├── icqp.js                      # 7-factor question scoring, dedupe, suppression, cap <= 8
+│   ├── briefCompiler.js             # Deterministic brief, checklist, and Markdown compiler
+│   ├── auth.js                      # JWT + bcryptjs auth handlers & requireAuth middleware
+│   ├── db.js                        # MongoDB Mongoose connection + in-memory fallback store
+│   └── models.js                    # UserModel & BriefRecordModel schemas
+├── shared/
+│   ├── schemas.js                   # Ajv schemas (API input + Call 1, 2, 3)
+│   ├── domainTemplates.js           # TAXONOMY_VERSION 1.0.0 checklists & ICQP weights
+│   ├── reasonCodes.js               # Status, category, domain, shape, delivery, reason enums
+│   └── lexicons.js                  # Negation, condition, optionality, quantifier, vague lexicons
+├── tests/
+│   ├── api.test.js                  # Health, example, validation, degraded E2E, injection, non-project
+│   ├── auth_briefs.test.js          # Register/login/me JWT + user-scoped brief CRUD
+│   ├── auth_ui.test.js              # Protected route redirects
+│   ├── camrd_icqp.test.js           # Exclusions, delegation, 8-question cap, ordering, TBC brief
+│   └── egrv.test.js                 # L0/L1/L2/L3 invariants & demote-only rule table
+├── docs/
+│   ├── API.md
+│   ├── ARCHITECTURE.md
+│   └── context.md                   # This file
+├── .env.example
+├── package.json
+├── server.js                        # Vercel Express entry point
+├── vercel.json                      # Vercel build/function/SPA config
+├── vitest.config.js
+├── LICENSE.md
+└── README.md
+```
+
+---
+
+## 6. Environment Variables & Commands
+
+### Key Environment Variables (`.env.example`)
+- `PORT=3001` (Express API port; Vite uses `3000`)
+- `NODE_ENV=development`
+- `PRIMARY_PROVIDER=gemini` (`gemini` | `openai`)
+- `GEMINI_API_KEY`, `GEMINI_MODEL` (code fallback `gemini-2.5-flash`; `.env.example` sets `gemini-4-hydrogen`)
+- `OPENAI_API_KEY`, `OPENAI_MODEL` (fallback `gpt-4o-mini`)
+- `MAX_REQUEST_CHARS=25000`, `RATE_LIMIT_WINDOW_MS=60000`, `RATE_LIMIT_MAX_REQUESTS=30`, `PROVIDER_TIMEOUT_MS=45000`
+- `MONGODB_URI`, `MONGODB_DB_NAME=briefready` (optional; falls back to in-memory store if empty/unreachable)
+- `JWT_SECRET` (used in `server/auth.js`; defaults to dev secret if unset—**must be set in production**)
+
+### Scripts (`package.json`)
+- `npm run dev` — Runs API (`node server/index.js`) and Vite (`:3000`) concurrently.
+- `npm run dev:server` / `npm run dev:client` — Run backend or frontend individually.
+- `npm run build` — Builds React SPA into `client/dist`.
+- `npm start` — Starts Express production server (serves API + `client/dist`).
+- `npm test` — Runs `vitest run`.
+
+### Current Test Status
+Verified via `npm test`: **5 test files passed, 23 tests passed**:
+- `tests/egrv.test.js` (8 tests)
+- `tests/api.test.js` (8 tests)
+- `tests/camrd_icqp.test.js` (4 tests)
+- `tests/auth_briefs.test.js` (2 tests)
+- `tests/auth_ui.test.js` (1 test)
+
+---
+
+## 7. What Is Next to Be Done
+
+### Completed
+- JWT authentication, MongoDB/in-memory persistence, saved briefs, and frontend auth routes are implemented and documented across `README.md`, `docs/API.md`, `docs/ARCHITECTURE.md`, and this file.
+- `JWT_SECRET` is documented in `.env.example` and enforced in production.
+
+### Hackathon Round 3 / Phase 4 Deliverables
+1. **70-Item Synthetic Benchmark & Evaluation Harness:**
+   - Author/label 70 synthetic requests across the 10 test categories (clear, vague, missing budget, missing deadline, conditional, exclusions, conflicts, prompt injection, multi-deliverable, non-project).
+   - Add automated evaluation scripts comparing BriefReady against a single-prompt baseline on `UCRR` (target `0.00`), `EQVR` (target `>= 0.95`), `SESR` (target `>= 0.90`), `FCR` (target `<= 0.05`), CAMRD precision/recall, and ICQP relevance/duplication/suppression.
+2. **Moderated UAT & Accessibility Audit:**
+   - Run moderated UAT (`n = 8`) measuring task completion, handover read-through, and Assumption Ledger traceability (`1.00` target).
+   - Audit UI to WCAG 2.2 AA (keyboard navigation, `aria-live` announcements, 200% zoom reflow, contrast).
+3. **Deployment:**
+   - Deploy the single Node service to Render or Railway with `MONGODB_URI`, `JWT_SECRET`, and `GEMINI_API_KEY` / `OPENAI_API_KEY` configured.
+
+### Post-Hackathon Roadmap (`README.md`)
+4. **Product & Platform Enhancements:**
+   - PDF export and brief revision comparison.
+   - Streaming stage updates (e.g., SSE) instead of timed loading labels.
+   - Shared (Redis) rate limiting for multi-instance deployments.
+   - Optional multi-language cue lexicons in `shared/lexicons.js`.
+   - Pluggable AI provider adapters beyond Gemini and OpenAI.

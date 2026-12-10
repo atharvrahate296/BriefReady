@@ -1,0 +1,424 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { X, ArrowRight, SkipForward, CheckCircle2, HelpCircle } from 'lucide-react';
+
+const PRESET_CONFIGS = {
+  gen_deadline: {
+    type: 'date_dropdown',
+    options: [
+      'Within 2 weeks',
+      'Within 1 month',
+      'Within 2–3 months',
+      'Flexible / Next quarter',
+      'Specific date…'
+    ]
+  },
+  gen_budget: {
+    type: 'dropdown_with_custom',
+    options: [
+      'Under $500 (₹40,000)',
+      '$500 – $1,500 (₹40k – ₹1.2L)',
+      '$1,500 – $5,000 (₹1.2L – ₹4L)',
+      '$5,000+ (₹4L+)',
+      'Time & materials / Hourly',
+      'Custom amount…'
+    ]
+  },
+  gen_definition_of_done: {
+    type: 'chips',
+    options: [
+      'Staging review & sign-off',
+      'Production deployment',
+      'Automated tests passing',
+      'Source code handoff',
+      'Documentation included'
+    ]
+  },
+  web_pages_list: {
+    type: 'chips',
+    options: ['Home', 'About', 'Services / Menu', 'Pricing', 'Contact Form', 'Blog', 'Login / Dashboard']
+  },
+  web_content_owner: {
+    type: 'dropdown_with_custom',
+    options: [
+      'Client provides all copy & images',
+      'Client provides copy; team sources stock media',
+      'Team writes copy & creates assets',
+      'Shared responsibility (TBD)',
+      'Custom…'
+    ]
+  },
+  web_core_features: {
+    type: 'chips',
+    options: ['Contact form', 'CMS / Admin', 'User authentication', 'Online payments', 'Search & filters', 'Analytics']
+  },
+  mobile_platforms: {
+    type: 'chips',
+    options: ['iOS', 'Android', 'Cross-platform (React Native / Flutter)']
+  },
+  mobile_auth_offline: {
+    type: 'dropdown_with_custom',
+    options: [
+      'Online-only with Email / OAuth login',
+      'No user login required',
+      'Offline support with cloud sync',
+      'Custom…'
+    ]
+  },
+  api_integrations: {
+    type: 'chips',
+    options: ['REST JSON API', 'OAuth2 / JWT', 'Payment gateway', 'Email / SMS notifications', 'Third-party webhooks']
+  },
+  api_auth_roles: {
+    type: 'dropdown_with_custom',
+    options: [
+      'Admin & Standard User roles',
+      'Single role / API key auth',
+      'Multi-tenant RBAC',
+      'Public read, authenticated write',
+      'Custom…'
+    ]
+  },
+  design_deliverables: {
+    type: 'chips',
+    options: ['Figma wireframes', 'High-fidelity UI screens', 'Interactive prototype', 'Design system / tokens', 'Developer handoff']
+  },
+  design_brand_kit: {
+    type: 'dropdown_with_custom',
+    options: [
+      'Client has existing logo & brand guidelines',
+      'Client has logo only; need colours & typography',
+      'Need full new brand identity',
+      'Custom…'
+    ]
+  },
+  ai_data_privacy: {
+    type: 'dropdown_with_custom',
+    options: [
+      'Zero data retention; no PII sent to models',
+      'Client-owned private dataset only',
+      'Anonymized / redacted inputs required',
+      'Custom…'
+    ]
+  },
+  ai_accuracy_fallback: {
+    type: 'dropdown_with_custom',
+    options: [
+      'Human-in-the-loop review before publishing',
+      'Conservative fallback when confidence is low',
+      'Automated validation + manual override',
+      'Custom…'
+    ]
+  }
+};
+
+function inferControlConfig(question) {
+  if (!question) return { type: 'text', options: [] };
+  if (question.fieldId && PRESET_CONFIGS[question.fieldId]) {
+    return PRESET_CONFIGS[question.fieldId];
+  }
+  const text = `${question.question || ''} ${question.fieldId || ''}`.toLowerCase();
+  if (/\b(date|deadline|launch|when|timeline|week|month|march|friday)\b/.test(text)) {
+    return PRESET_CONFIGS.gen_deadline;
+  }
+  if (/\b(budget|cost|price|ceiling|spend|fee)\b/.test(text)) {
+    return PRESET_CONFIGS.gen_budget;
+  }
+  if (question.source === 'conflict') {
+    return {
+      type: 'dropdown_with_custom',
+      options: ['Use the shorter / smaller option', 'Use the larger / extended option', 'Split into Phase 1 & Phase 2', 'Custom…']
+    };
+  }
+  return {
+    type: 'chips_or_text',
+    options: ['Confirmed in scope', 'Out of scope (exclude)', 'Defer to Phase 2']
+  };
+}
+
+const REASON_PRESETS = [
+  'Confirmed by client',
+  'Standard project scope decision',
+  'Technical / delivery constraint',
+  'Custom reason…'
+];
+
+export default function QuestionWizardModal({
+  isOpen,
+  questions,
+  onClose,
+  onAnswerQuestion,
+  onComplete
+}) {
+  const [stepIndex, setStepIndex] = useState(0);
+  const [dropdownVal, setDropdownVal] = useState('');
+  const [specificDate, setSpecificDate] = useState('');
+  const [customText, setCustomText] = useState('');
+  const [selectedChips, setSelectedChips] = useState([]);
+  const [reasonPreset, setReasonPreset] = useState(REASON_PRESETS[0]);
+  const [customReason, setCustomReason] = useState('');
+  const [validationError, setValidationError] = useState(null);
+
+  const currentQuestion = questions[stepIndex] || null;
+  const config = useMemo(() => inferControlConfig(currentQuestion), [currentQuestion]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setStepIndex(0);
+  }, [isOpen, questions.length]);
+
+  useEffect(() => {
+    if (!currentQuestion) return;
+    setValidationError(null);
+    setSpecificDate('');
+    setCustomText('');
+    setSelectedChips([]);
+    setReasonPreset(REASON_PRESETS[0]);
+    setCustomReason('');
+    if (config.type === 'date_dropdown' || config.type === 'dropdown_with_custom') {
+      setDropdownVal(config.options[0] || '');
+    } else {
+      setDropdownVal('');
+    }
+  }, [stepIndex, currentQuestion?.id, config]);
+
+  if (!isOpen || !currentQuestion) return null;
+
+  const isLast = stepIndex >= questions.length - 1;
+
+  function toggleChip(chip) {
+    setSelectedChips((prev) =>
+      prev.includes(chip) ? prev.filter((c) => c !== chip) : [...prev, chip]
+    );
+  }
+
+  function buildAnswerValue() {
+    if (config.type === 'date_dropdown') {
+      if (dropdownVal === 'Specific date…') {
+        return specificDate ? `Target date: ${specificDate}` : '';
+      }
+      return dropdownVal;
+    }
+    if (config.type === 'dropdown_with_custom') {
+      if (dropdownVal.startsWith('Custom')) {
+        return customText.trim();
+      }
+      return dropdownVal;
+    }
+    if (config.type === 'chips' || config.type === 'chips_or_text') {
+      const parts = [...selectedChips];
+      if (customText.trim()) parts.push(customText.trim());
+      return parts.join(', ');
+    }
+    return customText.trim();
+  }
+
+  function advanceOrFinish() {
+    if (isLast) {
+      onComplete();
+    } else {
+      setStepIndex((i) => i + 1);
+    }
+  }
+
+  function handleNext(e) {
+    e.preventDefault();
+    const answerValue = buildAnswerValue();
+    if (!answerValue) {
+      setValidationError('Please choose an option or enter a short answer (or click Skip).');
+      return;
+    }
+    const finalReason =
+      reasonPreset === 'Custom reason…' ? customReason.trim() || 'Confirmed by user' : reasonPreset;
+
+    onAnswerQuestion({
+      question: currentQuestion,
+      answerValue,
+      reason: finalReason
+    });
+    advanceOrFinish();
+  }
+
+  return (
+    <div className="br-modal-backdrop" role="dialog" aria-modal="true" aria-label="Clarify project details">
+      <div className="br-modal br-wizard-modal">
+        <div className="br-card-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <span className="br-badge br-badge-mono">
+              QUESTION {stepIndex + 1} OF {questions.length}
+            </span>
+            <span className="br-badge br-badge-unclear">{currentQuestion.priorityBand}</span>
+          </div>
+          <button type="button" className="br-btn br-btn-sm" onClick={onClose} aria-label="Close question window">
+            <X size={14} />
+          </button>
+        </div>
+
+        <form className="br-card-body br-wizard-body" onSubmit={handleNext}>
+          <div className="br-wizard-progress">
+            <div
+              className="br-wizard-progress-bar"
+              style={{ width: `${((stepIndex + 1) / questions.length) * 100}%` }}
+            />
+          </div>
+
+          <h2 className="br-wizard-question">
+            <HelpCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{currentQuestion.question}</span>
+          </h2>
+          <p className="br-muted-note">{currentQuestion.whyItMatters}</p>
+
+          {/* Standardized Input Control */}
+          <div className="br-wizard-control">
+            {(config.type === 'date_dropdown' || config.type === 'dropdown_with_custom') && (
+              <>
+                <label className="br-field-label" htmlFor="wizard-select">
+                  Select an option
+                </label>
+                <select
+                  id="wizard-select"
+                  className="br-input br-select"
+                  value={dropdownVal}
+                  onChange={(e) => {
+                    setDropdownVal(e.target.value);
+                    setValidationError(null);
+                  }}
+                >
+                  {config.options.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+
+                {config.type === 'date_dropdown' && dropdownVal === 'Specific date…' && (
+                  <div style={{ marginTop: '0.55rem' }}>
+                    <label className="br-field-label" htmlFor="wizard-date-picker">
+                      Pick exact date
+                    </label>
+                    <input
+                      id="wizard-date-picker"
+                      type="date"
+                      className="br-input"
+                      value={specificDate}
+                      onChange={(e) => {
+                        setSpecificDate(e.target.value);
+                        setValidationError(null);
+                      }}
+                    />
+                  </div>
+                )}
+
+                {config.type === 'dropdown_with_custom' && dropdownVal.startsWith('Custom') && (
+                  <div style={{ marginTop: '0.55rem' }}>
+                    <input
+                      type="text"
+                      className="br-input"
+                      placeholder="Enter specific value…"
+                      value={customText}
+                      onChange={(e) => {
+                        setCustomText(e.target.value);
+                        setValidationError(null);
+                      }}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+
+            {(config.type === 'chips' || config.type === 'chips_or_text') && (
+              <>
+                <span className="br-field-label">Select one or more</span>
+                <div className="br-chip-grid">
+                  {config.options.map((chip) => {
+                    const active = selectedChips.includes(chip);
+                    return (
+                      <button
+                        key={chip}
+                        type="button"
+                        className={`br-chip ${active ? 'is-selected' : ''}`}
+                        onClick={() => {
+                          toggleChip(chip);
+                          setValidationError(null);
+                        }}
+                      >
+                        {active && <CheckCircle2 size={13} />} {chip}
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  type="text"
+                  className="br-input"
+                  style={{ marginTop: '0.6rem' }}
+                  placeholder="Or add a short detail in one line (optional)…"
+                  value={customText}
+                  onChange={(e) => {
+                    setCustomText(e.target.value);
+                    setValidationError(null);
+                  }}
+                />
+              </>
+            )}
+
+            {config.type === 'text' && (
+              <input
+                type="text"
+                className="br-input"
+                placeholder="Short answer…"
+                value={customText}
+                onChange={(e) => {
+                  setCustomText(e.target.value);
+                  setValidationError(null);
+                }}
+              />
+            )}
+          </div>
+
+          {/* Standardized Reason Dropdown */}
+          <div className="br-wizard-reason">
+            <label className="br-field-label" htmlFor="wizard-reason">
+              Decision basis (logged in Assumption Ledger)
+            </label>
+            <select
+              id="wizard-reason"
+              className="br-input br-select"
+              value={reasonPreset}
+              onChange={(e) => setReasonPreset(e.target.value)}
+            >
+              {REASON_PRESETS.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+            {reasonPreset === 'Custom reason…' && (
+              <input
+                type="text"
+                className="br-input"
+                style={{ marginTop: '0.45rem' }}
+                placeholder="Why are we deciding this?"
+                value={customReason}
+                onChange={(e) => setCustomReason(e.target.value)}
+              />
+            )}
+          </div>
+
+          {validationError && (
+            <div className="br-banner br-banner-error" role="alert">
+              <span>{validationError}</span>
+            </div>
+          )}
+
+          <div className="br-wizard-actions">
+            <button type="button" className="br-btn br-btn-sm" onClick={advanceOrFinish}>
+              <SkipForward size={14} /> Skip
+            </button>
+            <button type="submit" className="br-btn br-btn-primary">
+              {isLast ? 'Finish & Update Brief' : 'Next'} <ArrowRight size={15} />
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

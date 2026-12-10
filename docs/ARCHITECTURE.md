@@ -8,7 +8,7 @@ For setup instructions, see the [README](../README.md). For endpoint-level detai
 
 ## 1. Design in one paragraph
 
-BriefReady is a **single Node.js service**. Express exposes a small JSON API and, in production, serves the built React app from `client/dist`. The analysis pipeline is a deterministic core wrapped around a small number of constrained model calls. Models may only *propose* requirements and verdicts; deterministic code decides what becomes `Confirmed`. Shared JSON Schemas and enums live in `shared/` so the API boundary, the AI boundary, and the tests agree on the same contracts.
+BriefReady is a **single Node.js service**. Express exposes a small JSON API and, in production, serves the built React app from `client/dist`. The analysis pipeline is a deterministic core wrapped around a small number of constrained model calls. Models may only *propose* requirements and verdicts; deterministic code decides what becomes `Confirmed`. Shared JSON Schemas and enums live in `shared/` so the API boundary, the AI boundary, and the tests agree on the same contracts. JWT authentication and MongoDB-backed saved briefs sit around the pipeline; an in-memory store keeps development and tests runnable without a database.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -47,20 +47,28 @@ BriefReady is a **single Node.js service**. Express exposes a small JSON API and
 | File | Responsibility | Key exports |
 | :--- | :--- | :--- |
 | `server/index.js` | Express app factory, security headers, routes, SPA fallback, error handler. | `createApp`, `EXAMPLE_REQUEST` |
+| `server.js` | Vercel entry point: connects the database and default-exports the Express app. | default Express app |
 | `server/inputGuard.js` | Validates the request body, enforces limits, applies the in-memory rate limiter, freezes the original text, creates a hash and analysis ID. | `guardAndFreezeInput`, `checkRateLimit`, `resetRateLimits` |
 | `server/pipeline.js` | Orchestrates extraction, verification, classification, gap detection, prioritisation, and compilation. | `runAnalysisPipeline` |
-| `server/aiProvider.js` | Provider registry, Gemini/OpenAI adapters, schema repair loop, retries, model fallback, degraded detection. | `hasAnyProviderConfigured`, `runCall1Extraction`, `runCall2AdversarialVerdict`, `runCall3GapContextualisation` |
+| `server/aiProvider.js` | Provider registry, Gemini/OpenAI adapters, schema repair loop, retries, model fallback, degraded detection, Gemini key test. | `hasAnyProviderConfigured`, `runCall1Extraction`, `runCall2AdversarialVerdict`, `runCall3GapContextualisation`, `testGeminiConnection` |
 | `server/rulesFallbackExtractor.js` | Sentence-based extractor used when no provider is available or all calls fail. | `extractCandidatesRulesOnly`, `detectProjectContextRules` |
 | `server/verification/egrv.js` | L0 span resolution, L1 polarity/condition checks, L3 grounding, ambiguity detection, and the final rule table. | `resolveSpanL0`, `checkPolarityL1`, `checkGroundingL3`, `detectAmbiguity`, `classifyCandidate` |
 | `server/conflictDetector.js` | Finds typed quantity conflicts within a category and demotes both items. | `detectConflicts` |
 | `server/camrd.js` | Selects domain checklists, detects absent/excluded/delegated fields, and triages gaps. | `detectMissingRequirements` |
 | `server/icqp.js` | Scores, suppresses, deduplicates, orders, and caps client questions. | `prioritiseQuestions` |
 | `server/briefCompiler.js` | Builds the structured brief, deliverables checklist, and Markdown export. | `compileBrief`, `renderBriefMarkdown` |
+| `server/auth.js` | Registration/login validation, bcrypt hashing, JWT signing, and the `requireAuth` middleware. | `requireAuth`, `handleRegister`, `handleLogin`, `handleMe` |
+| `server/db.js` | MongoDB connection and user/brief CRUD with an in-memory fallback for development and tests. | `connectDatabase`, `getStorageMode`, `saveBriefRecord`, `listBriefRecordsByUser`, `deleteBriefRecord` |
+| `server/models.js` | Mongoose schemas for users and saved brief snapshots. | `UserModel`, `BriefRecordModel` |
 | `shared/schemas.js` | Ajv schemas for API input and all three AI calls. | `AnalysisInputSchema`, `Call1ExtractionSchema`, `Call2VerdictSchema`, `Call3GapContextSchema`, validators |
 | `shared/domainTemplates.js` | Versioned domain checklists, ICQP weights, factor labels. | `DOMAIN_TEMPLATES`, `TAXONOMY_VERSION`, `ICQP_FACTOR_WEIGHTS`, `ICQP_FACTOR_LABELS` |
 | `shared/reasonCodes.js` | Statuses, categories, priorities, domains, shapes, delivery models, reason codes. | `REQUIREMENT_STATUS`, `REASON_CODES`, … |
 | `shared/lexicons.js` | Negation, condition, optionality, quantifier, vague-term, synonym, and actor lexicons. | `NEGATION_CUES`, `VAGUE_QUALIFIERS`, `GROUNDING_SYNONYMS`, … |
-| `client/src/App.jsx` | Input view, workspace tabs, status filters, evidence highlighting, inline editing, ledger, copy, reset, loading stages. | default app component |
+| `client/src/App.jsx` | Router shell, public pages, and protected workspace/briefs routes. | default app component |
+| `client/src/context/AuthContext.jsx` | JWT session state, sign-in/register, and token persistence. | `AuthProvider`, `useAuth` |
+| `client/src/pages/WorkspacePage.jsx` | Input view, workspace tabs, status filters, evidence highlighting, inline editing, ledger, copy, reset, loading stages. | default page component |
+| `client/src/pages/` | Home, Features, How It Works, Saved Briefs, Sign In, and Register pages. | page components |
+| `client/src/components/` | Navbar, Footer, API settings and question wizard modals, and the 3D hero scene. | UI components |
 | `client/src/utils/briefHelpers.js` | Client-ready brief Markdown, title derivation, questions copy text. | `buildClientBriefMarkdown`, `buildQuestionsCopyText`, `deriveProjectTitle` |
 
 ---
@@ -371,7 +379,16 @@ This is deliberately narrow: it catches quantitative contradictions, not arbitra
 
 ---
 
-## 9. Brief compiler
+## 9. Authentication and persistence
+
+- **Auth (`server/auth.js`).** Passwords are hashed with `bcryptjs` (10 rounds). Login/registration return a 7-day HS256 JWT; `requireAuth` reads `Authorization: Bearer <token>` and sets `req.user`. `JWT_SECRET` is mandatory in production, random per process in development, and fixed for tests.
+- **Storage (`server/db.js`).** With a reachable `MONGODB_URI`, Mongoose is used; without one outside production, an in-memory store keeps the app runnable. Production startup fails if MongoDB is not configured. `getStorageMode()` reports `mongodb` or `memory_fallback` to `/api/health`.
+- **Models (`server/models.js`).** `UserModel` stores name, unique lowercase email, password hash, and role. `BriefRecordModel` stores a user-scoped snapshot: project title, raw prompt, domains, deadline, budget, definition of done, counts, confirmed summary, questions, and ledger.
+- **Scoping.** Every `/api/briefs` operation filters by `req.user.id`; lists cap at 30. Analyses are never persisted unless the user explicitly saves one.
+
+---
+
+## 10. Brief compiler
 
 `compileBrief` builds the structured brief from classified items:
 
@@ -391,11 +408,11 @@ Deliverables are split into `confirmed` (checked) and `provisional` (unchecked, 
 
 ---
 
-## 10. Frontend architecture
+## 11. Frontend architecture
 
-### 10.1 State
+### 11.1 Routing and state
 
-`App.jsx` is a single component with local state:
+`App.jsx` is the router shell: public routes for `/`, `/features`, `/how-it-works`, `/signin`, and `/register`; protected routes for `/workspace` and `/briefs`. `AuthContext` holds the JWT session and redirects unauthenticated visitors to `/signin`. The workspace logic lives in `client/src/pages/WorkspacePage.jsx` with local state:
 
 | State | Purpose |
 | :--- | :--- |
@@ -413,7 +430,7 @@ Deliverables are split into `confirmed` (checked) and `provisional` (unchecked, 
 | `copiedKey`, `clipboardFallback` | Clipboard feedback or selectable fallback textarea. |
 | `liveAnnouncement` | `aria-live` status message. |
 
-### 10.2 Workspace layout
+### 11.2 Workspace layout
 
 - **Desktop:** two panes. Left is the immutable original request; right is the review workspace.
 - **Mobile:** segmented control between request, gaps, and brief.
@@ -424,7 +441,7 @@ Deliverables are split into `confirmed` (checked) and `provisional` (unchecked, 
   4. Assumption Ledger
 - Every card can jump to its evidence with "Show in request"; the matching span is wrapped in `<mark>` and scrolled into view.
 
-### 10.3 Human edits
+### 11.3 Human edits
 
 `startEditing` / `submitEdit` require both a value and a reason. On submit:
 
@@ -434,18 +451,19 @@ Deliverables are split into `confirmed` (checked) and `provisional` (unchecked, 
 
 A ledger entry is prepended with `field`, `value`, `reason`, `resolvedId`, and a timestamp. Ledger entries suppress the corresponding missing-decision card and checklist line.
 
-### 10.4 Privacy controls
+### 11.4 Privacy controls
 
 - Drafts are stored at `briefready_optin_draft_v1` **only** when the opt-in toggle is on.
 - Turning the toggle off removes the key immediately.
 - The "clear saved draft" action also clears the textarea.
 - A pre-analysis disclosure explains that text is sent to an external AI provider.
+- The JWT session is stored at `briefready_auth_token_v1`; saved briefs are fetched only for the signed-in user.
 
-### 10.5 Clipboard
+### 11.5 Clipboard
 
 The app uses `navigator.clipboard.writeText` when available. On permission denial or absence, it opens a read-only textarea with the text selected, so copy always has a fallback.
 
-### 10.6 Accessibility
+### 11.6 Accessibility
 
 - Icon + text + colour for every status.
 - `role="tablist"` / `role="tab"` / `aria-selected` on navigation.
@@ -455,10 +473,13 @@ The app uses `navigator.clipboard.writeText` when available. On permission denia
 
 ---
 
-## 11. Failure handling
+## 12. Failure handling
 
 | Failure | Handling |
 | :--- | :--- |
+| Missing/invalid JWT | `401` on every protected endpoint; the UI redirects to `/signin`. |
+| Duplicate registration email | `409` with a safe message. |
+| Production missing `JWT_SECRET` / `MONGODB_URI` | Startup fails with an explicit configuration error. |
 | Empty or whitespace input | `400` with a friendly message; zero model calls. |
 | Invalid JSON | `400 "Malformed JSON request body."` |
 | Oversized request | `413` with the character limit. |
@@ -476,19 +497,21 @@ The app uses `navigator.clipboard.writeText` when available. On permission denia
 
 ---
 
-## 12. Testing strategy
+## 13. Testing strategy
 
 | Suite | Focus |
 | :--- | :--- |
 | `tests/api.test.js` | Route contracts, degraded end-to-end analysis, non-project detection, injection resistance. |
+| `tests/auth_briefs.test.js` | Registration, login, JWT validation, protected access, and user-scoped brief CRUD. |
+| `tests/auth_ui.test.js` | Protected client routes redirect unauthenticated visitors to sign-in. |
 | `tests/egrv.test.js` | Span resolution tiers, negation/condition/optionality handling, grounding, and the demote-only invariant. |
 | `tests/camrd_icqp.test.js` | Exclusion handling, delegation, ranking, cap, dependency order, brief placeholders. |
 
-Tests are deterministic and offline: no provider credentials are needed. The API tests force degraded mode through the request body.
+Tests are deterministic and offline: no provider credentials or reachable database are needed. The API tests force degraded mode through the request body, and the in-memory store is used under `NODE_ENV=test`.
 
 ---
 
-## 13. Extension guide
+## 14. Extension guide
 
 ### Add a domain checklist
 
@@ -520,11 +543,12 @@ Edit `ICQP_FACTOR_WEIGHTS` and the per-field `factorScores`. Keep the 8-question
 
 ---
 
-## 14. Deployment notes
+## 15. Deployment notes
 
 - **Single service.** `npm run build` then `npm start`; Express serves `client/dist` when it exists.
+- **Vercel.** `vercel.json` uses the Express preset, runs `npm run build`, and Vercel serves the generated static build. `server.js` is the function entry point, `/api/*` is handled by Express, and all other paths are rewritten to the SPA. Set `NODE_ENV=production`, `JWT_SECRET`, `MONGODB_URI`, and provider keys in the Vercel project.
 - **Port.** Read from `PORT`. Render/Railway inject it automatically.
 - **Health check.** Point the platform probe at `/api/health`.
-- **Secrets.** Set `GEMINI_API_KEY` / `OPENAI_API_KEY` as environment variables; never commit `.env`.
+- **Secrets.** Set `GEMINI_API_KEY` / `OPENAI_API_KEY`, `JWT_SECRET`, and `MONGODB_URI` as environment variables; never commit `.env`. The service refuses to start in production without `JWT_SECRET` or `MONGODB_URI`.
 - **Scaling.** The rate limiter is in-memory and per instance. Horizontal scaling requires a shared store.
 - **Proxy awareness.** `req.ip` reflects the socket address; behind a proxy, configure Express `trust proxy` if you need real client IPs for rate limiting.

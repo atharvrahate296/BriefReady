@@ -22,10 +22,10 @@ import { REQUIREMENT_STATUS } from '../shared/reasonCodes.js';
  * Orchestrates the 15-step BriefReady pipeline.
  * Returns a complete, auditable AnalysisResult.
  */
-export async function runAnalysisPipeline({ analysisId, requestHash, originalRequest, forceDegraded = false }) {
+export async function runAnalysisPipeline({ analysisId, requestHash, originalRequest, forceDegraded = false, providerConfig = null }) {
   const startedAt = Date.now();
   const stageTimings = {};
-  let degradedMode = forceDegraded || !hasAnyProviderConfigured();
+  let degradedMode = forceDegraded || !hasAnyProviderConfigured(providerConfig);
   let activeProvider = 'rules_only';
 
   // Step 5-6: Context + Candidate Extraction (Call 1 or Rules Fallback)
@@ -33,7 +33,7 @@ export async function runAnalysisPipeline({ analysisId, requestHash, originalReq
   let extraction = null;
 
   if (!degradedMode) {
-    const call1 = await runCall1Extraction(originalRequest);
+    const call1 = await runCall1Extraction(originalRequest, providerConfig);
     if (call1.ok) {
       extraction = call1.data;
       activeProvider = call1.provider;
@@ -75,7 +75,7 @@ export async function runAnalysisPipeline({ analysisId, requestHash, originalReq
       }));
 
     if (eligibleForL2.length > 0) {
-      const call2 = await runCall2AdversarialVerdict(eligibleForL2);
+      const call2 = await runCall2AdversarialVerdict(eligibleForL2, providerConfig);
       if (call2.ok) {
         for (const v of call2.data.verdicts) {
           verdictMap.set(v.id, v);
@@ -145,7 +145,8 @@ export async function runAnalysisPipeline({ analysisId, requestHash, originalReq
     const call3 = await runCall3GapContextualisation({
       context: extraction.context,
       missingEssentials: camrdResult.missingEssentials,
-      originalRequest
+      originalRequest,
+      providerConfig
     });
     if (call3.ok) {
       for (const cq of call3.data.contextualisedQuestions) {

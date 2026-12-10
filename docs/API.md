@@ -2,10 +2,10 @@
 
 BriefReady exposes a small JSON API from the Express server in `server/index.js`. In production the same server also serves the built React app; API routes always take precedence over the SPA fallback.
 
-- **Default base URL (development):** `http://localhost:3001`
+- **Default base URL (development):** `http://localhost:3001` (or `API_PORT` / `PORT`)
 - **Content type:** `application/json`
-- **Authentication:** none (single-user / demo deployment)
-- **Persistence:** none — request text is never stored
+- **Authentication:** `POST /api/auth/register` and `POST /api/auth/login` return a JWT; protected endpoints require `Authorization: Bearer <token>`.
+- **Persistence:** MongoDB stores account profiles and briefs explicitly saved by authenticated users; unsaved analyses are not persisted.
 
 For how the analysis is produced, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -15,16 +15,49 @@ For how the analysis is produced, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Liveness and configuration status. |
-| `GET` | `/api/example` | Illustrative client request for demos. |
-| `POST` | `/api/analyze` | Runs the full pipeline and returns an analysis result. |
+| `GET` | `/api/health` | Public liveness and storage status. |
+| `POST` | `/api/auth/register` | Creates an account and returns a JWT. |
+| `POST` | `/api/auth/login` | Signs in and returns a JWT. |
+| `GET` | `/api/auth/me` | Returns the authenticated user's profile. |
+| `GET` | `/api/example` | Returns the illustrative client request (JWT required). |
+| `POST` | `/api/analyze` | Runs the full pipeline (JWT required). |
+| `POST` | `/api/settings/test-gemini` | Tests a user-supplied Gemini key/model (JWT required). |
+| `GET`, `POST` | `/api/briefs` | Lists and saves the authenticated user's briefs. |
+| `DELETE` | `/api/briefs/:id` | Deletes one authenticated user's brief. |
 | `GET` | `*` | Serves `client/dist/index.html` when a production build exists (non-API paths only). |
+
+### Authentication
+
+Registration accepts a name of at least two characters, a valid email address, and a password of at least six characters. Email addresses are normalized to lowercase and must be unique.
+
+```bash
+curl -X POST http://localhost:3001/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"name":"John Doe","email":"john@example.com","password":"password123"}'
+```
+
+The successful response contains `{ "token": "...", "user": { ... } }`. Login has the same response shape. Send the token as `Authorization: Bearer <token>` to `/api/auth/me`, `/api/example`, `/api/analyze`, `/api/settings/test-gemini`, and `/api/briefs`.
+
+Protected API calls without a valid token return `401`. The browser also redirects unauthenticated visits to `/workspace` and `/briefs` to `/signin`, then returns users to their requested page after sign-in.
+
+### Account and brief endpoints
+
+| Endpoint | Request | Response |
+| :--- | :--- | :--- |
+| `POST /api/auth/register` | `{ name, email, password }` | `201 { token, user }` |
+| `POST /api/auth/login` | `{ email, password }` | `200 { token, user }` |
+| `GET /api/auth/me` | Bearer JWT | `200 { user }` |
+| `GET /api/briefs` | Bearer JWT | `200 { briefs }` (up to 30, newest first) |
+| `POST /api/briefs` | `{ projectTitle, rawPrompt, domains, targetDeadline, budget, definitionOfDone, counts, confirmedSummary, questions, assumptionLedger }` | `201 { brief }` |
+| `DELETE /api/briefs/:id` | Bearer JWT | `200 { ok: true }`, or `404` if not owned |
+
+Passwords are stored as bcrypt hashes. Tokens are 7-day HS256 JWTs. Every brief operation is scoped to `req.user.id`, so one account cannot read or delete another account's briefs.
 
 ---
 
 ## GET /api/health
 
-Returns service status and whether an AI provider key is configured. Safe for platform health probes.
+Returns service status, whether an AI provider key is configured, and the selected storage mode. Safe for platform health probes.
 
 ### Response `200`
 
@@ -32,7 +65,8 @@ Returns service status and whether an AI provider key is configured. Safe for pl
 {
   "status": "ok",
   "providerConfigured": true,
-  "persistence": "none"
+  "storageMode": "mongodb",
+  "persistence": "mongodb_opt_in"
 }
 ```
 
@@ -40,7 +74,8 @@ Returns service status and whether an AI provider key is configured. Safe for pl
 | :--- | :--- | :--- |
 | `status` | string | Always `"ok"` when the process is serving. |
 | `providerConfigured` | boolean | `true` if at least one of `GEMINI_API_KEY` / `OPENAI_API_KEY` is set. |
-| `persistence` | string | Always `"none"`; documents the zero-retention policy. |
+| `storageMode` | string | `"mongodb"` or `"memory_fallback"`. |
+| `persistence` | string | `"mongodb_opt_in"` or `"memory_opt_in"`. |
 
 ### Example
 
@@ -71,8 +106,43 @@ Returns the example request used by the "Load example" button in the UI.
 ### Example
 
 ```bash
-curl http://localhost:3001/api/example
+curl http://localhost:3001/api/example \
+  -H "Authorization: Bearer <token>"
 ```
+
+---
+
+## POST /api/settings/test-gemini
+
+Validates a user-supplied Gemini API key and model before the browser saves them locally. Requires a Bearer JWT.
+
+### Request body
+
+```json
+{
+  "apiKey": "AIza...",
+  "model": "gemini-2.5-flash"
+}
+```
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `apiKey` | string | Yes | Gemini API key, at least 10 characters. |
+| `model` | string | No | Model ID; defaults to `GEMINI_MODEL` or `gemini-2.5-flash`. |
+
+### Response `200`
+
+```json
+{
+  "ok": true,
+  "model": "gemini-2.5-flash",
+  "message": "Connection verified! Gemini (gemini-2.5-flash) is ready."
+}
+```
+
+Failures return `{ "ok": false, "error": "..." }` with `400` (invalid key/model) or `502` (upstream failure).
+
+> **Per-request keys:** `POST /api/analyze` accepts optional `X-Gemini-API-Key` and `X-Gemini-Model` headers. When present, they override the server's Gemini configuration for that analysis only.
 
 ---
 
@@ -102,6 +172,7 @@ Runs the complete 15-step pipeline and returns an auditable analysis.
 
 ```bash
 curl -X POST http://localhost:3001/api/analyze \
+  -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{
     "requestText": "We need a website with Home and Contact pages. No blog. Launch by 15 March if copy is ready."
@@ -389,6 +460,7 @@ curl -X POST http://localhost:3001/api/analyze \
 
 ```bash
 curl -X POST http://localhost:3001/api/analyze \
+  -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{
     "requestText": "Build a modern website quickly for our bakery. Home and Contact pages, no blog.",
@@ -413,6 +485,8 @@ All errors return JSON with an `error` string. The input text is never echoed ba
 | Status | When | Example message |
 | :--- | :--- | :--- |
 | `400` | Invalid body, unknown fields, empty text, control characters, malformed JSON. | `"Please paste a client project request before analyzing."` |
+| `401` | Missing, expired, or invalid JWT on a protected endpoint. | `"Authentication required. Please sign in."` |
+| `409` | Registration email is already in use. | `"An account with this email already exists."` |
 | `413` | Request exceeds the character limit. | `"Request exceeds the 25,000 character limit."` |
 | `429` | Rate limit exceeded. | `"Rate limit exceeded. Please wait 42s before trying again."` |
 | `500` | Unexpected pipeline or server failure. | `"Analysis could not be completed. Your input was preserved — please retry."` |
@@ -448,6 +522,9 @@ All errors return JSON with an `error` string. The input text is never echoed ba
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `PORT` | `3001` | Listen port. |
+| `JWT_SECRET` | random per process in development | Signs sessions; required in production. |
+| `MONGODB_URI` | — | Enables MongoDB storage; required in production. Empty uses the in-memory store outside production. |
+| `MONGODB_DB_NAME` | `briefready` | Database name when the URI has no path database. |
 | `PRIMARY_PROVIDER` | `gemini` | Provider order; the other configured provider becomes the fallback. |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | —, `gemini-2.5-flash` | Gemini credentials and model. |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | —, `gpt-4o-mini` | OpenAI credentials and model. |
