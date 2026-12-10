@@ -429,7 +429,7 @@ Tests do not call external AI providers; pipeline tests use `forceDegraded: true
 
 ## Deploy on Vercel
 
-This repository is configured for a single Vercel project. `server.js` is the Express entry point, and `vercel.json` builds the Vite client, runs the API as one Vercel Function, and rewrites non-API routes to the SPA.
+This repository is configured for a single Vercel project. `server.js` is the Express entry point, and `vercel.json` builds the Vite client into `client/dist`, bundles that folder inside the Express Vercel Function (`functions["server.js"].includeFiles`), and lets Express serve the SPA for every non-`/api` route. Serving the UI from the function keeps the build output in one place and works regardless of the project's dashboard Output Directory setting.
 
 1. Import the repo at [vercel.com/new](https://vercel.com/new).
 2. Keep **Root Directory** at the repository root.
@@ -446,10 +446,12 @@ GEMINI_API_KEY=your-gemini-key
 GEMINI_MODEL=gemini-2.5-flash
 ```
 
-5. Deploy, then verify `https://<project>.vercel.app/api/health`.
+5. Deploy, then verify `https://<project>.vercel.app/api/health` **and** that `https://<project>.vercel.app/` renders the app.
 
 Notes:
 
+- Keep **Output Directory** unset (or set it to `client/dist`) in the dashboard. `vercel.json` is the source of truth.
+- If `/` returns `Cannot GET /`, the function is missing `client/dist`: check that `buildCommand` ran and that the `includeFiles` entry in `vercel.json` still matches the entry file (`server.js`).
 - MongoDB Atlas is required; the in-memory fallback is not durable on serverless.
 - Rate limits are per function instance, not global.
 - Vercel Functions have a 300-second default duration; the provider timeout remains 45 seconds per call.

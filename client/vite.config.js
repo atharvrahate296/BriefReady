@@ -9,7 +9,6 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, path.resolve(__dirname, '..'), '');
   const apiPort = env.API_PORT || env.PORT || '3001';
   const preferredUiPort = Number(env.VITE_PORT || (Number(apiPort) === 3000 ? 3001 : 3000));
-  const isVercel = process.env.VERCEL === '1';
 
   if (preferredUiPort === Number(apiPort)) {
     throw new Error('VITE_PORT and the API port must be different.');
@@ -19,11 +18,24 @@ export default defineConfig(({ mode }) => {
     root: __dirname,
     plugins: [react()],
     build: {
-      // Vercel serves static assets from public/; local builds keep client/dist.
-      outDir: isVercel
-        ? path.resolve(__dirname, '..', 'public')
-        : path.resolve(__dirname, 'dist'),
-      emptyOutDir: true
+      // One deterministic output dir for local builds, `npm start`, and Vercel.
+      // vercel.json ships client/dist inside the Express function bundle.
+      outDir: path.resolve(__dirname, 'dist'),
+      emptyOutDir: true,
+      rollupOptions: {
+        output: {
+          // Keep the initial entry chunk small: vendor code and the lazy-loaded
+          // three.js scene each get their own long-term-cacheable file.
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('three')) return 'three';
+            if (id.includes('lucide-react')) return 'icons';
+            if (id.includes('react-router')) return 'router';
+            if (id.includes('react')) return 'react';
+            return undefined;
+          }
+        }
+      }
     },
     server: {
       port: preferredUiPort,

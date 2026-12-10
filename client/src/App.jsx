@@ -1,15 +1,27 @@
-import React, { useEffect } from 'react';
+import React, { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import Navbar from './components/Navbar.jsx';
 import Footer from './components/Footer.jsx';
-import HomePage from './pages/HomePage.jsx';
-import WorkspacePage from './pages/WorkspacePage.jsx';
-import HowItWorksPage from './pages/HowItWorksPage.jsx';
-import FeaturesPage from './pages/FeaturesPage.jsx';
-import SavedBriefsPage from './pages/SavedBriefsPage.jsx';
-import SignInPage from './pages/SignInPage.jsx';
-import RegisterPage from './pages/RegisterPage.jsx';
+
+// Routes are split into their own chunks so the initial load only ships the shell.
+const HomePage = lazy(() => import('./pages/HomePage.jsx'));
+const WorkspacePage = lazy(() => import('./pages/WorkspacePage.jsx'));
+const HowItWorksPage = lazy(() => import('./pages/HowItWorksPage.jsx'));
+const FeaturesPage = lazy(() => import('./pages/FeaturesPage.jsx'));
+const SavedBriefsPage = lazy(() => import('./pages/SavedBriefsPage.jsx'));
+const SignInPage = lazy(() => import('./pages/SignInPage.jsx'));
+const RegisterPage = lazy(() => import('./pages/RegisterPage.jsx'));
+
+function RouteFallback() {
+  return (
+    <div className="br-page">
+      <div className="br-card" role="status" style={{ maxWidth: 560, margin: '40px auto', textAlign: 'center' }}>
+        <p>Loading…</p>
+      </div>
+    </div>
+  );
+}
 
 function ScrollToTop() {
   const { pathname } = useLocation();
@@ -44,30 +56,32 @@ export default function App() {
         <div className="br-app-shell">
           <Navbar />
           <div className="br-app-content">
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route
-                path="/workspace"
-                element={
-                  <ProtectedRoute>
-                    <WorkspacePage />
-                  </ProtectedRoute>
-                }
-              />
-              <Route path="/how-it-works" element={<HowItWorksPage />} />
-              <Route path="/features" element={<FeaturesPage />} />
-              <Route
-                path="/briefs"
-                element={
-                  <ProtectedRoute>
-                    <SavedBriefsPage />
-                  </ProtectedRoute>
-                }
-              />
-              <Route path="/signin" element={<SignInPage />} />
-              <Route path="/register" element={<RegisterPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+            <Suspense fallback={<RouteFallback />}>
+              <Routes>
+                <Route path="/" element={<HomePage />} />
+                <Route
+                  path="/workspace"
+                  element={
+                    <ProtectedRoute>
+                      <WorkspacePage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route path="/how-it-works" element={<HowItWorksPage />} />
+                <Route path="/features" element={<FeaturesPage />} />
+                <Route
+                  path="/briefs"
+                  element={
+                    <ProtectedRoute>
+                      <SavedBriefsPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route path="/signin" element={<SignInPage />} />
+                <Route path="/register" element={<RegisterPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
           </div>
           <Footer />
         </div>

@@ -16,10 +16,19 @@ import {
 import { requireAuth, handleRegister, handleLogin, handleMe } from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Vercel runs this file from the function bundle root (process.cwd()), while a
+// plain `node server/index.js` resolves relative to this file. Check both.
 const CLIENT_DIST = [
+  path.resolve(process.cwd(), 'client/dist'),
+  path.resolve(process.cwd(), 'public'),
   path.resolve(__dirname, '../client/dist'),
   path.resolve(__dirname, '../public')
-].find((dir) => fs.existsSync(dir));
+].find((dir) => fs.existsSync(path.join(dir, 'index.html')));
+
+if (!CLIENT_DIST) {
+  console.warn('Built client not found — run "npm run build" to serve the UI.');
+}
 
 const asyncHandler = (handler) => (req, res, next) =>
   Promise.resolve(handler(req, res, next)).catch(next);
@@ -135,9 +144,18 @@ export function createApp() {
 
   // Serve built React frontend in production
   if (CLIENT_DIST) {
-    app.use(express.static(CLIENT_DIST));
+    // Vite emits content-hashed files under /assets, so they can be cached hard.
+    app.use(
+      '/assets',
+      express.static(path.join(CLIENT_DIST, 'assets'), {
+        immutable: true,
+        maxAge: '1y'
+      })
+    );
+    app.use(express.static(CLIENT_DIST, { index: false, maxAge: '1h' }));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
+      res.setHeader('Cache-Control', 'no-cache');
       return res.sendFile(path.join(CLIENT_DIST, 'index.html'));
     });
   }

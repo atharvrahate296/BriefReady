@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowRight,
@@ -11,7 +11,9 @@ import {
   Layers,
   ListChecks
 } from 'lucide-react';
-import HeroScene3D from '../components/HeroScene3D.jsx';
+
+// `three` is heavy, so the WebGL scene loads after the hero copy paints.
+const HeroScene3D = lazy(() => import('../components/HeroScene3D.jsx'));
 
 export default function HomePage() {
   return (
@@ -61,7 +63,19 @@ export default function HomePage() {
           </div>
 
           <div className="br-hero-visual">
-            <HeroScene3D />
+            <Suspense
+              fallback={
+                <div className="br-hero-3d-shell" aria-hidden="true">
+                  <div className="br-hero-3d-topbar">
+                    <span className="br-mono-tag">INTERACTIVE 3D · LOADING SCENE</span>
+                    <span className="br-hero-3d-dot" />
+                  </div>
+                  <div className="br-hero-3d-canvas" />
+                </div>
+              }
+            >
+              <HeroScene3D />
+            </Suspense>
           </div>
         </div>
       </section>
