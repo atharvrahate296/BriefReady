@@ -16,7 +16,10 @@ import {
 import { requireAuth, handleRegister, handleLogin, handleMe } from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CLIENT_DIST = path.resolve(__dirname, '../client/dist');
+const CLIENT_DIST = [
+  path.resolve(__dirname, '../client/dist'),
+  path.resolve(__dirname, '../public')
+].find((dir) => fs.existsSync(dir));
 
 const asyncHandler = (handler) => (req, res, next) =>
   Promise.resolve(handler(req, res, next)).catch(next);
@@ -131,7 +134,7 @@ export function createApp() {
   }));
 
   // Serve built React frontend in production
-  if (fs.existsSync(CLIENT_DIST)) {
+  if (CLIENT_DIST) {
     app.use(express.static(CLIENT_DIST));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
